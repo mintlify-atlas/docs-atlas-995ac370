@@ -1,0 +1,113 @@
+{
+  "projectType": "data-platform",
+  "projectName": "OceanBase Database",
+  "projectDescription": "A high-performance distributed relational database supporting HTAP workloads, MySQL compatibility, vector search, and full-text search at massive scale.",
+  "theme": "aspen",
+  "primaryColor": "#1A56DB",
+  "lightColor": "#EBF2FF",
+  "darkColor": "#0E2D6B",
+  "navigation": {
+    "tabs": [
+      {
+        "tab": "Documentation",
+        "groups": [
+          {
+            "group": "Get Started",
+            "pages": [
+              "introduction",
+              "quickstart-all-in-one",
+              "quickstart-docker",
+              "quickstart-kubernetes"
+            ]
+          },
+          {
+            "group": "Architecture",
+            "pages": [
+              "architecture/overview",
+              "architecture/storage-engine",
+              "architecture/sql-engine",
+              "architecture/high-availability"
+            ]
+          },
+          {
+            "group": "Key Features",
+            "pages": [
+              "features/htap",
+              "features/vector-search",
+              "features/full-text-search",
+              "features/mysql-compatibility",
+              "features/multi-tenancy"
+            ]
+          },
+          {
+            "group": "Operations",
+            "pages": [
+              "operations/deployment",
+              "operations/configuration",
+              "operations/monitoring",
+              "operations/backup-restore"
+            ]
+          }
+        ]
+      },
+      {
+        "tab": "Developer Guide",
+        "groups": [
+          {
+            "group": "Building from Source",
+            "pages": [
+              "dev/build-and-run",
+              "dev/toolchain",
+              "dev/ide-settings"
+            ]
+          },
+          {
+            "group": "Internals",
+            "pages": [
+              "dev/memory-management",
+              "dev/data-structures",
+              "dev/logging",
+              "dev/debugging"
+            ]
+          },
+          {
+            "group": "Contributing",
+            "pages": [
+              "dev/contributing",
+              "dev/coding-standards",
+              "dev/testing"
+            ]
+          }
+        ]
+      }
+    ]
+  },
+  "keyFeatures": [
+    "HTAP (Hybrid Transactional/Analytical Processing) without additional cost",
+    "Vector search for AI applications and semantic search",
+    "Full-text search with multiple tokenizer parsers (IK, ngram, whitespace)",
+    "MySQL compatibility for easy migration",
+    "Multi-tenancy with strong resource isolation",
+    "Paxos-based high availability (RPO=0, RTO<8s)",
+    "Transparent linear scalability up to 1,500 nodes and PB data",
+    "TPC-C 707 million tmpC and TPC-H 15.26 million QphH performance",
+    "70-90% storage cost savings via compression",
+    "Shared-nothing distributed architecture"
+  ],
+  "publicApiSurface": [
+    "MySQL protocol interface (port 2881)",
+    "obclient CLI tool",
+    "observer process (OBServer node)",
+    "obproxy connection proxy",
+    "obd.sh deployment utility",
+    "ob_malloc/ob_free/ob_realloc memory APIs",
+    "LOG_DEBUG/LOG_INFO/LOG_WARN/LOG_ERROR logging macros",
+    "ObHashMap<Key, Value> container",
+    "ObArray<T> / ObSEArray<T, N> containers",
+    "ObString string class",
+    "SQL: SET ob_enable_show_trace, SHOW TRACE",
+    "SQL: SELECT last_trace_id()",
+    "ALTER SYSTEM SET debug_sync_timeout",
+    "ALTER SYSTEM SET syslog_io_bandwidth_limit"
+  ]
+}

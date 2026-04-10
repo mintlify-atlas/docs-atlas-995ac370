@@ -1,0 +1,96 @@
+---
+title: "Storage Engine: Tablets, Memtable, and Compaction"
+description: "OceanBase's storage engine uses a log-structured design with in-memory MemTables, SSTable compaction, and tablet-based partitioning for high performance."
+---
+
+OceanBase's storage engine is built around a Log-Structured Merge-tree (LSM-tree) design. All writes land first in an in-memory write buffer (MemTable), which is periodically flushed to immutable on-disk files (SSTables). Background compaction jobs merge SSTables to reclaim space and keep read amplification bounded. This design allows OceanBase to absorb high write throughput without random I/O, while still delivering fast reads through multi-version data merging.
+
+## Tablets
+
+A **Tablet** is the fundamental physical storage unit in OceanBase. Each physical partition of a table is represented by one Tablet on each replica node. Tablets store ordered data records and are the objects that get migrated between Log Streams for load balancing.
+
+The Tablet subsystem lives in `src/storage/tablet/`. Key responsibilities include:
+
+- Maintaining references to the active MemTable and all frozen SSTables for a partition
+- Managing schema versions across DDL changes
+- Tracking auto-increment sequences and tablet metadata
+- Coordinating with the checkpoint and SLOG subsystems for crash recovery
+
+<Note>
+For a two-level partition table, each leaf sub-partition corresponds to exactly one Tablet. The first-level partition has no direct Tablet — it is a logical grouping only.
+</Note>
+
+## MemTable
+
+When a write (INSERT, UPDATE, DELETE) is applied to a Tablet, the change is recorded in the Tablet's active **MemTable** before being acknowledged. The MemTable is an in-memory data structure that buffers recent mutations and supports multi-version concurrency control (MVCC) — each version of a row is tagged with its transaction version number.
+
+The MemTable subsystem lives in `src/storage/memtable/`. Key interfaces are defined in `src/storage/ob_i_memtable.h` and `src/storage/ob_i_tablet_memtable.h`.
+
+<CardGroup cols={2}>
+  <Card title="Write path" icon="pen">
+    Mutations are appended to the MemTable along with the REDO log entry. The write is considered durable once the log entry is committed by Paxos replication.
+  </Card>
+  <Card title="Read path" icon="magnifying-glass">
+    Reads merge data from all MemTables (active + frozen) and from SSTables on disk, applying MVCC visibility rules to present a consistent snapshot.
+  </Card>
+</CardGroup>
+
+When a MemTable reaches its size threshold, it is frozen (made read-only) and a new active MemTable is created. The frozen MemTable is then scheduled for flushing to disk as an SSTable.
+
+## SSTable
+
+An **SSTable** (Sorted String Table) is an immutable, sorted, compressed on-disk file that stores the flushed contents of a frozen MemTable. SSTables are stored in block format in `src/storage/blocksstable/`, which handles micro-block encoding, compression, and checksumming.
+
+OceanBase's block storage is managed through `src/storage/blockstore/` and `src/storage/macro_cache/`, which provide block-level caching and I/O management.
+
+| Property | Description |
+|---|---|
+| Immutable | SSTables are never modified after creation; all updates create new SSTables |
+| Sorted | Rows within an SSTable are stored in primary key order |
+| Compressed | Micro-blocks are compressed on write using configurable codecs |
+| Versioned | Each SSTable carries a snapshot version range for MVCC visibility |
+
+## Compaction
+
+Because reads must merge data across potentially many SSTables and MemTables, OceanBase runs background **compaction** jobs to reduce read amplification. The compaction subsystem is in `src/storage/compaction/`, with additional TTL-based compaction logic in `src/storage/compaction_ttl/`.
+
+OceanBase supports two types of compaction:
+
+<CardGroup cols={2}>
+  <Card title="Minor compaction" icon="layer-group">
+    Merges multiple frozen MemTables and small SSTables together. Runs frequently to keep the number of in-memory and small on-disk layers bounded.
+  </Card>
+  <Card title="Major compaction (merge)" icon="arrows-rotate">
+    Merges all SSTables for a Tablet into a single baseline SSTable. Triggered on a schedule (typically nightly). Reclaims the most space and produces the most read-efficient layout.
+  </Card>
+</CardGroup>
+
+<Info>
+Major compaction in OceanBase is a cluster-wide coordinated operation. The system ensures all tablets complete their compaction before advancing the global merge version, maintaining a consistent snapshot across the cluster.
+</Info>
+
+## Column store
+
+In addition to the default row-oriented storage, OceanBase supports a **column store** layout for analytical workloads. Column store is implemented in `src/storage/column_store/`. With column store, data for each column is stored separately, enabling vectorized scans that read only the columns needed by a query.
+
+This means a single OceanBase cluster can serve both OLTP workloads (row store) and OLAP workloads (column store) without separate systems — the HTAP capability described in the key features.
+
+## Additional storage subsystems
+
+The `src/storage/` directory contains several additional subsystems that support the core LSM-tree engine:
+
+| Subsystem | Directory | Purpose |
+|---|---|---|
+| Backup | `backup/` | Logical and physical backup and restore coordination |
+| High availability | `high_availability/` | Tablet migration, replica rebuild, and HA operations |
+| Full-text search | `fts/` | Inverted index support for full-text search queries |
+| Vector index | `vector_index/` | Vector similarity index for AI and semantic search |
+| LOB storage | `lob/` | Large object (text/blob) storage management |
+| Direct load | `direct_load/` | Bypass-log bulk data loading for fast imports |
+| Transaction table | `tx_table/` | Tracks transaction status for MVCC read visibility |
+| Lock wait manager | `lock_wait_mgr/` | Manages row-level lock wait queues |
+| Temporary files | `tmp_file/` | Spill-to-disk for sort and hash operations |
+
+<Note>
+Vector index support (`src/storage/vector_index/`) enables OceanBase to function as a vector database, supporting high-throughput, low-latency similarity search for AI applications and recommendation systems alongside its relational workloads.
+</Note>

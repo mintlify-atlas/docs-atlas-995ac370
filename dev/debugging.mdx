@@ -1,0 +1,349 @@
+---
+title: "Debug OceanBase with GDB, SQL Trace, and Debug Sync"
+description: "Debug OceanBase using GDB with debug-info packages, SQL SHOW TRACE output, and debug sync points to pause execution at specific code locations."
+---
+
+OceanBase provides several complementary debugging approaches to cover different scenarios. GDB works well for single-process, single-thread investigation or for inspecting core dumps, but cannot be used effectively for multi-threaded scenarios because halting the process interrupts the internal heartbeat. SQL Trace gives a high-level timing breakdown of any SQL request with no recompilation. Debug Sync lets you surgically pause a specific thread at a named code location without breaking the rest of the process. Logging remains the most universally applicable method — add `LOG_DEBUG` statements, rebuild, redeploy, and search the output.
+
+## GDB
+
+GDB is useful for debugging a single OceanBase observer process in single-thread scenarios, or for post-mortem analysis of core dumps. For multi-threaded live debugging, prefer logging or Debug Sync.
+
+<Steps>
+  <Step title="Find the observer process ID">
+    ```bash
+    ps -ef | grep observer
+    # or
+    pidof observer
+    ```
+  </Step>
+  <Step title="Attach GDB to the process">
+    ```bash
+    gdb observer <pid>
+    ```
+
+    You can now set breakpoints, inspect variables, and use all standard GDB commands. Refer to the [GDB manual](https://sourceware.org/gdb/current/onlinedocs/gdb.html/) for details.
+  </Step>
+  <Step title="Get the package revision">
+    If you are debugging an RPM-deployed observer, obtain the revision string from the binary:
+
+    ```bash
+    # In the observer runtime path
+    ./observer -V
+    ```
+
+    Example output:
+
+    ```txt
+    observer (OceanBase_CE 4.1.0.1)
+
+    REVISION: 102000042023061314-43bca414d5065272a730c92a645c3e25768c1d05
+    BUILD_BRANCH: HEAD
+    BUILD_TIME: Jun 13 2023 14:26:23
+    BUILD_FLAGS: RelWithDebInfo
+    BUILD_INFO:
+    ```
+
+    If the binary fails to start due to a missing shared library, prepend the library path:
+
+    ```bash
+    LD_LIBRARY_PATH=../lib:$LD_LIBRARY_PATH ./observer -V
+    ```
+
+    You need the first segment of `REVISION`: `102000042023061314`.
+  </Step>
+  <Step title="Download the debug-info RPM">
+    Search for the revision prefix on one of the OceanBase RPM mirrors:
+
+    | Architecture | OS | Mirror URL |
+    |---|---|---|
+    | x86\_64 | el7 | `http://mirrors.aliyun.com/oceanbase/community/stable/el/7/x86_64/` |
+    | x86\_64 | el8 | `https://mirrors.aliyun.com/oceanbase/community/stable/el/8/x86_64/` |
+    | aarch64 | el7 | `https://mirrors.aliyun.com/oceanbase/community/stable/el/7/aarch64/` |
+    | aarch64 | el8 | `https://mirrors.aliyun.com/oceanbase/community/stable/el/8/aarch64/` |
+
+    Search for `102000042023061314` to locate the matching `oceanbase-ce-debuginfo` package.
+  </Step>
+  <Step title="Extract the debug symbols">
+    ```bash
+    rpm2cpio oceanbase-ce-debuginfo-4.1.0.1-102000042023061314.el7.x86_64.rpm | cpio -div
+    ```
+
+    This produces:
+
+    ```txt
+    .
+    └── usr
+        └── lib
+            └── debug
+                ├── .build-id
+                │   └── ee
+                │       ├── f87ee72d228069aab083d8e6d2fa2fcb5c03f2 -> ../../../../../home/admin/oceanbase/bin/observer
+                │       └── f87ee72d228069aab083d8e6d2fa2fcb5c03f2.debug -> ../../home/admin/oceanbase/bin/observer.debug
+                └── home
+                    └── admin
+                        └── oceanbase
+                            └── bin
+                                └── observer.debug
+    ```
+
+    `observer.debug` is the debug symbols file you need.
+  </Step>
+  <Step title="Load debug symbols in GDB">
+    Attach to the process or open a core dump, then load the symbol file:
+
+    <CodeGroup>
+
+    ```bash attach to process
+    gdb ./observer `pidof observer`
+    ```
+
+    ```bash open a core dump
+    gdb ./observer <coredump file name>
+    ```
+
+    </CodeGroup>
+
+    Without symbols, `bt` shows only addresses:
+
+    ```txt
+    (gdb) bt
+    #0  0x00007fb6e9c36d62 in pthread_cond_timedwait@@GLIBC_2.3.2 () from /lib64/libpthread.so.0
+    #1  0x00007fb6f9f44862 in ob_pthread_cond_timedwait ()
+    #2  0x00007fb6eee8d206 in oceanbase::common::ObThreadCond::wait_us(unsigned long) ()
+    ```
+
+    After loading the symbols:
+
+    ```bash
+    (gdb) symbol-file usr/lib/debug/home/admin/oceanbase/bin/observer.debug
+    Reading symbols from usr/lib/debug/home/admin/oceanbase/bin/observer.debug...
+    ```
+
+    The same `bt` now includes source locations and parameters:
+
+    ```txt
+    (gdb) bt
+    #0  0x00007fb6e9c36d62 in pthread_cond_timedwait@@GLIBC_2.3.2 () from /lib64/libpthread.so.0
+    #1  0x00007fb6f9f44862 in ob_pthread_cond_timedwait (__cond=0x7fb6fb1d5340, __mutex=0x7fb6fb1d5318, __abstime=0x7fb6b3ed41d0)
+        at deps/oblib/src/lib/thread/ob_tenant_hook.cpp:124
+    #2  0x00007fb6eee8d206 in oceanbase::common::ObThreadCond::wait_us (this=<optimized out>, time_us=140422679606016)
+        at deps/oblib/src/lib/lock/ob_thread_cond.cpp:106
+    #3  0x00007fb6f34b21c8 in oceanbase::common::ObThreadCond::wait (this=0x7fb6fb1d5310, time_ms=200)
+        at deps/oblib/src/lib/lock/ob_thread_cond.h:69
+    #4  oceanbase::observer::ObUniqTaskQueue<oceanbase::observer::ObServerSchemaTask, oceanbase::observer::ObServerSchemaUpdater>::run1 (
+        this=<optimized out>) at src/observer/ob_uniq_task_queue.h:417
+    ```
+  </Step>
+</Steps>
+
+## SQL trace
+
+SQL Trace records timing and execution-phase information for any SQL statement with no code changes required.
+
+<Steps>
+  <Step title="Enable tracing for your session">
+    ```sql
+    SET ob_enable_show_trace=1;
+    ```
+  </Step>
+  <Step title="Run the query you want to trace">
+    ```sql
+    SELECT * FROM t, t1 WHERE t.id = t1.id;
+    ```
+  </Step>
+  <Step title="Retrieve the trace output">
+    ```sql
+    SHOW TRACE;
+    ```
+
+    Example output:
+
+    ```txt
+    obclient> show trace;
+    +-------------------------------------------+----------------------------+------------+
+    | Operation                                 | StartTime                  | ElapseTime |
+    +-------------------------------------------+----------------------------+------------+
+    | com_query_process                         | 2023-07-06 15:30:49.907532 | 9.547 ms   |
+    | └── mpquery_single_stmt                   | 2023-07-06 15:30:49.907552 | 9.506 ms   |
+    |     ├── sql_compile                       | 2023-07-06 15:30:49.907615 | 6.605 ms   |
+    |     │   ├── pc_get_plan                   | 2023-07-06 15:30:49.907658 | 0.024 ms   |
+    |     │   └── hard_parse                    | 2023-07-06 15:30:49.907763 | 6.421 ms   |
+    |     │       ├── parse                     | 2023-07-06 15:30:49.907773 | 0.119 ms   |
+    |     │       ├── resolve                   | 2023-07-06 15:30:49.907952 | 0.780 ms   |
+    |     │       ├── rewrite                   | 2023-07-06 15:30:49.908857 | 1.320 ms   |
+    |     │       ├── optimize                  | 2023-07-06 15:30:49.910209 | 3.002 ms   |
+    |     │       ├── code_generate             | 2023-07-06 15:30:49.913243 | 0.459 ms   |
+    |     │       └── pc_add_plan               | 2023-07-06 15:30:49.914016 | 0.140 ms   |
+    |     └── sql_execute                       | 2023-07-06 15:30:49.914239 | 2.675 ms   |
+    |         ├── open                          | 2023-07-06 15:30:49.914246 | 0.217 ms   |
+    |         ├── response_result               | 2023-07-06 15:30:49.914496 | 1.956 ms   |
+    |         │   └── do_local_das_task         | 2023-07-06 15:30:49.914584 | 0.862 ms   |
+    |         └── close                         | 2023-07-06 15:30:49.916474 | 0.415 ms   |
+    |             ├── close_das_task            | 2023-07-06 15:30:49.916486 | 0.037 ms   |
+    |             └── end_transaction           | 2023-07-06 15:30:49.916796 | 0.064 ms   |
+    +-------------------------------------------+----------------------------+------------+
+    18 rows in set (0.01 sec)
+    ```
+  </Step>
+</Steps>
+
+## Debug sync
+
+GDB halts the entire observer process when it hits a breakpoint. Because OceanBase relies on internal heartbeats, a halted process quickly becomes non-functional. Debug Sync solves this by suspending only the specific thread that reaches a named sync point, while allowing all other threads to continue.
+
+<Note>
+  Debug Sync compiles into release builds and can be used on production systems, though it should be used with care.
+</Note>
+
+<Steps>
+  <Step title="Declare the sync point">
+    Open `ob_debug_sync_point.h` and add your point name to the `OB_DEBUG_SYNC_POINT_DEF` macro:
+
+    ```cpp
+    #define OB_DEBUG_SYNC_POINT_DEF(ACT)                               \
+        ACT(INVALID_DEBUG_SYNC_POINT, = 0)                             \
+        ACT(NOW,)                                                      \
+        ACT(MAJOR_FREEZE_BEFORE_SYS_COORDINATE_COMMIT,)                \
+        ACT(BEFORE_REBALANCE_TASK_EXECUTE,)                            \
+        ACT(REBALANCE_TASK_MGR_BEFORE_EXECUTE_OVER,)                   \
+        ACT(UNIT_BALANCE_BEFORE_PARTITION_BALANCE,)
+    ```
+  </Step>
+  <Step title="Insert the sync point in code">
+    Place `DEBUG_SYNC(YOUR_POINT_NAME)` at the exact line where you want the thread to pause:
+
+    ```cpp
+    int ObRootService::do_restart()
+    {
+      int ret = OB_SUCCESS;
+
+      const int64_t tenant_id = OB_SYS_TENANT_ID;
+      SpinWLockGuard rs_list_guard(broadcast_rs_list_lock_);
+      // ...
+      DEBUG_SYNC(BEFORE_UNIT_MANAGER_LOAD);
+      // ...
+    }
+    ```
+
+    The same point name can be placed at multiple call sites.
+  </Step>
+  <Step title="Enable the Debug Sync subsystem">
+    Debug Sync is disabled when `debug_sync_timeout` is 0. Enable it by setting a positive timeout (unit: microseconds):
+
+    ```sql
+    ALTER SYSTEM SET debug_sync_timeout='100000s';
+    ```
+  </Step>
+  <Step title="Activate your sync point">
+    ```sql
+    SET ob_global_debug_sync = 'BEFORE_UNIT_MANAGER_LOAD wait_for signal_name execute 10000';
+    ```
+
+    - `wait_for signal_name` — the thread will block until `signal_name` is signalled.
+    - `execute 10000` — automatically deactivate the sync point after 10 000 executions.
+
+    The thread that hits `DEBUG_SYNC(BEFORE_UNIT_MANAGER_LOAD)` will now block at that location.
+  </Step>
+  <Step title="Do your debugging">
+    With the target thread paused, you can attach GDB to the process, run SQL queries to inspect system state, or examine log output — without triggering heartbeat timeouts in other threads.
+  </Step>
+  <Step title="Release the thread">
+    Signal the waiting thread to continue:
+
+    ```sql
+    SET ob_global_debug_sync = 'now signal signal_name';
+    -- or wake all threads waiting on this signal:
+    SET ob_global_debug_sync = 'now broadcast signal_name';
+    ```
+  </Step>
+  <Step title="Clean up">
+    Clear the sync point so it stops blocking future executions:
+
+    ```sql
+    SET ob_global_debug_sync = 'BEFORE_UNIT_MANAGER_LOAD clear';
+    ```
+
+    Disable the Debug Sync subsystem entirely:
+
+    ```sql
+    ALTER SYSTEM SET debug_sync_timeout=0;
+    ```
+  </Step>
+</Steps>
+
+<Accordion title="How Debug Sync works internally">
+  When a thread reaches a `DEBUG_SYNC` call and the corresponding sync point is active, the thread enters a `condition_variable::wait` loop. It holds no global locks while waiting, so the rest of the observer continues to operate normally. When another session executes `now signal signal_name` or `now broadcast signal_name`, the condition variable is notified and the waiting thread resumes. The implementation is in `ob_debug_sync.cpp` / `ob_debug_sync.h`.
+</Accordion>
+
+## Logging for debugging
+
+Logging is the most versatile debugging method — it works in all scenarios, requires no special setup, and leaves a persistent record of what happened.
+
+<Steps>
+  <Step title="Add LOG_DEBUG statements">
+    Find the relevant code path and add log statements to print the variables you need:
+
+    ```cpp
+    LOG_DEBUG("insert sql generated", K(insert_sql));
+    ```
+
+    To also capture the call stack at that point:
+
+    ```cpp
+    LOG_DEBUG("insert sql generated", K(insert_sql), K(lbt()));
+    ```
+  </Step>
+  <Step title="Rebuild and redeploy">
+    ```bash
+    # In the OceanBase build directory
+    make -j$(nproc)
+    ```
+
+    Then redeploy the updated observer binary.
+  </Step>
+  <Step title="Lower the log level to DEBUG">
+    ```sql
+    ALTER SYSTEM SET syslog_level='DEBUG';
+    -- or at session scope:
+    SET ob_log_level=debug;
+    ```
+  </Step>
+  <Step title="Reproduce the issue and find your logs">
+    ```bash
+    grep 'insert sql generated' /path/to/log/observer.log
+    ```
+
+    To find all logs for a specific request, first get its trace ID:
+
+    ```sql
+    SELECT last_trace_id();
+    ```
+
+    Then grep for that trace ID across all log files:
+
+    ```bash
+    grep 'YD9F97F000001-0005FFB71FCF95C7-0-0' /path/to/log/observer.log
+    ```
+  </Step>
+  <Step title="Resolve call stack addresses (if used)">
+    If your log contained `K(lbt())`, resolve the printed addresses:
+
+    ```bash
+    addr2line -pCfe ./bin/observer \
+      0x14371609 0xe4ce783 0x54fd9b6 0x54ebb1b 0x905e62e 0x92a4dc8 \
+      0x905df11 0x905dc94 0x13d2278e 0x13d22be3 0x6b10b81 0x6b0f0f7 \
+      0x62e2491 0x10ff6409 0x1475f87a 0x10ff6428 0x1475f1c2 0x1476ba83 \
+      0x14767fb5 0x14767ae8 0x7ff340250e25 0x7ff33fd0ff1d
+    ```
+  </Step>
+</Steps>
+
+<Tip>
+  If your `LOG_DEBUG` statements are not appearing even after lowering the log level, the log rate limiter may be suppressing them. Raise the bandwidth limit and per-error limit:
+
+  ```sql
+  ALTER SYSTEM SET syslog_io_bandwidth_limit='1G';
+  ALTER SYSTEM SET diag_syslog_per_error_limit=1000;
+  ```
+</Tip>

@@ -1,97 +1,67 @@
 ---
-title: "Introduction"
-description: "Welcome to the new home for your documentation"
+title: "OceanBase: Distributed Database for HTAP and AI"
+description: "OceanBase is a high-performance distributed relational database with MySQL compatibility, vector search, full-text search, and HTAP at petabyte scale."
 ---
 
-## Setting up
+OceanBase Database is a distributed relational database developed by Ant Group, built on a shared-nothing architecture using the Paxos consensus protocol. It handles transactional (OLTP), analytical (OLAP), and AI workloads in a single cluster — no ETL pipelines or separate infrastructure required.
 
-Get your documentation site up and running in minutes.
-
-<Card
-  title="Start here"
-  icon="rocket"
-  href="/quickstart"
-  horizontal
->
-  Follow our three step quickstart guide.
-</Card>
-
-## Make it yours
-
-Design a docs site that looks great and empowers your users.
-
-<Columns cols={2}>
-  <Card
-    title="Edit locally"
-    icon="pen-to-square"
-    href="/development"
-  >
-    Edit your docs locally and preview them in real time.
+<CardGroup cols={2}>
+  <Card title="Quick Start (All-in-One)" icon="rocket" href="/quickstart-all-in-one">
+    Deploy a standalone OceanBase instance in minutes with the all-in-one installer
   </Card>
-  <Card
-    title="Customize your site"
-    icon="palette"
-    href="/essentials/settings"
-  >
-    Customize the design and colors of your site to match your brand.
+  <Card title="Start with Docker" icon="docker" href="/quickstart-docker">
+    Run OceanBase in a container for local development and testing
   </Card>
-    <Card
-    title="Set up navigation"
-    icon="map"
-    href="/essentials/navigation"
-  >
-    Organize your docs to help users find what they need and succeed with your product.
+  <Card title="System Architecture" icon="sitemap" href="/architecture/overview">
+    Understand zones, partitions, log streams, and the OBServer process model
   </Card>
-  <Card
-    title="API documentation"
-    icon="terminal"
-    href="/api-reference/introduction"
-  >
-    Auto-generate API documentation from OpenAPI specifications.
+  <Card title="Key Features" icon="star" href="/features/htap">
+    Explore HTAP, vector search, full-text search, and multi-tenancy
   </Card>
-</Columns>
+</CardGroup>
 
-## Create beautiful pages
+## Why OceanBase?
 
-Everything you need to create world-class documentation.
+OceanBase is trusted by more than 2,000 customers across financial services, telecom, retail, and internet industries. It powers mission-critical workloads at Ant Group and Alipay.
 
-<Columns cols={2}>
-  <Card
-    title="Write with MDX"
-    icon="pen-fancy"
-    href="/essentials/markdown"
-  >
-    Use MDX to style your docs pages.
+<CardGroup cols={2}>
+  <Card title="HTAP Without Extra Cost" icon="chart-mixed" href="/features/htap">
+    Run real-time analytics on live transactional data — no ETL pipelines needed
   </Card>
-  <Card
-    title="Code samples"
-    icon="code"
-    href="/essentials/code"
-  >
-    Add sample code to demonstrate how to use your product.
+  <Card title="Vector Search" icon="microchip-ai" href="/features/vector-search">
+    Built-in vector indexing for AI applications, recommendations, and semantic search
   </Card>
-  <Card
-    title="Images"
-    icon="image"
-    href="/essentials/images"
-  >
-    Display images and other media.
+  <Card title="Full-Text Search" icon="magnifying-glass" href="/features/full-text-search">
+    IK, ngram, and whitespace tokenizers for rich text search across your data
   </Card>
-  <Card
-    title="Reusable snippets"
-    icon="recycle"
-    href="/essentials/reusable-snippets"
-  >
-    Write once and reuse across your docs.
+  <Card title="MySQL Compatible" icon="database" href="/features/mysql-compatibility">
+    Migrate from MySQL with minimal application changes — same protocol and SQL dialect
   </Card>
-</Columns>
+</CardGroup>
 
-## Need inspiration?
+## Key metrics
 
-<Card
-  title="See complete examples"
-  icon="stars"
-  href="https://mintlify.com/customers"
->
-  Browse our showcase of exceptional documentation sites.
-</Card>
+| Metric | Value |
+|--------|-------|
+| TPC-C performance | 707 million tmpC |
+| TPC-H performance | 15.26 million QphH @30000GB |
+| Max cluster size | 1,500 nodes, PB-scale data |
+| High availability | RPO = 0, RTO &lt; 8 seconds |
+| Storage savings | 70–90% reduction via compression |
+
+## For developers
+
+<CardGroup cols={2}>
+  <Card title="Build from Source" icon="hammer" href="/dev/build-and-run">
+    Compile OceanBase from source in debug or release mode
+  </Card>
+  <Card title="Contributing Guide" icon="code-pull-request" href="/dev/contributing">
+    Learn how to contribute code, tests, and documentation
+  </Card>
+  <Card title="Database Internals" icon="gear" href="/dev/memory-management">
+    Explore memory management, data structures, and the logging framework
+  </Card>
+  <Card title="Debugging Guide" icon="bug" href="/dev/debugging">
+    Use GDB, debug sync points, and SQL trace to diagnose issues
+  </Card>
+</CardGroup>

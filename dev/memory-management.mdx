@@ -1,0 +1,180 @@
+---
+title: "Memory Management in OceanBase: ob_malloc and Allocators"
+description: "OceanBase uses a custom memory allocator (ob_malloc) with tenant isolation, context IDs, and memory labels for tracking and diagnosing leaks."
+---
+
+OceanBase replaces the standard C library allocator with a custom memory management layer that integrates multi-tenant resource isolation directly into every allocation. Every byte of heap memory is tagged with a tenant ID, a context ID, and a human-readable label, making it possible to attribute memory usage to a specific tenant and module at any point in time. This document covers the core allocation interfaces, the object-lifecycle macros built on top of them, the arena allocator optimized for short-lived request memory, and the conventions used throughout the codebase for object reuse.
+
+## `ob_malloc` / `ob_free` / `ob_realloc`
+
+OceanBase exposes a set of libc-style allocation functions. Internally, `ob_malloc` uses the `tenant_id` and `ctx_id` fields of `ObMemAttr` to route the call to the correct `ObTenantCtxAllocator`, which enforces per-tenant memory limits. `ob_free` recovers the allocator pointer from a fixed header that precedes the returned buffer and returns memory directly to the pool. `ob_realloc` does **not** expand in place; it performs `ob_malloc` + `memcpy` + `ob_free`.
+
+```cpp
+inline void *ob_malloc(const int64_t nbyte, const ObMemAttr &attr = default_memattr);
+inline void ob_free(void *ptr);
+inline void *ob_realloc(void *ptr, const int64_t nbyte, const ObMemAttr &attr);
+```
+
+A plain string buffer allocation with an explicit label looks like this:
+
+```cpp
+// Allocate a read buffer tagged with the label "ReadBuf"
+char *buf = static_cast<char *>(ob_malloc(disk_addr.size_, "ReadBuf"));
+// ... use buf ...
+ob_free(buf);
+```
+
+## `ObMemAttr`: tagging every allocation
+
+Every allocation is described by an `ObMemAttr` struct. Understanding its fields is essential for reading memory diagnostics in the logs.
+
+```cpp
+struct ObMemAttr
+{
+  uint64_t    tenant_id_;  // tenant
+  ObLabel     label_;      // label or module
+  uint64_t    ctx_id_;     // refer to ob_mod_define.h, each ctx id is corresponding to a ObTenantCtxAllocator
+  uint64_t    sub_ctx_id_; // please ignore it
+  ObAllocPrio prio_;       // priority
+};
+```
+
+<AccordionGroup>
+  <Accordion title="tenant_id">
+    Memory allocation statistics and limits are enforced per tenant. Each tenant has its own pool, and exceeding the limit causes allocation to fail rather than impacting other tenants.
+  </Accordion>
+  <Accordion title="label">
+    At the beginning, OceanBase used a predefined method to create memory labels for each module. Currently, `ObLabel` is constructed directly from constant strings. When using `ob_malloc` you can pass a string literal directly: `ob_malloc(disk_addr.size_, "ReadBuf")`.
+  </Accordion>
+  <Accordion title="ctx_id">
+    Each `ctx_id` of each tenant creates a separate `ObTenantCtxAllocator` that tracks allocation usage independently. Use `DEFAULT_CTX_ID` in normal code. Special modules (LIBEASY, PLAN_CACHE_CTX_ID, etc.) have dedicated IDs so their footprint can be observed in isolation. A typical periodic memory dump in the log looks like:
+
+    ```txt
+    [2024-01-02 20:05:50.375549] INFO  [LIB] operator() (ob_malloc_allocator.cpp:537) [47814][MemDumpTimer][T0][Y0-0000000000000000-0-0] [lt=10] [MEMORY] tenant: 500, limit: 9,223,372,036,854,775,807 hold: 800,768,000 rpc_hold: 0 cache_hold: 0 cache_used: 0 cache_item_count: 0
+    [MEMORY] ctx_id=           DEFAULT_CTX_ID hold_bytes=    270,385,152 limit=             2,147,483,648
+    [MEMORY] ctx_id=                    GLIBC hold_bytes=      8,388,608 limit= 9,223,372,036,854,775,807
+    [MEMORY] ctx_id=                 CO_STACK hold_bytes=    106,954,752 limit= 9,223,372,036,854,775,807
+    [MEMORY] ctx_id=                  LIBEASY hold_bytes=      4,194,304 limit= 9,223,372,036,854,775,807
+    [MEMORY] ctx_id=            LOGGER_CTX_ID hold_bytes=     12,582,912 limit= 9,223,372,036,854,775,807
+    [MEMORY] ctx_id=                  PKT_NIO hold_bytes=     17,969,152 limit= 9,223,372,036,854,775,807
+    [MEMORY] ctx_id=           SCHEMA_SERVICE hold_bytes=    135,024,640 limit= 9,223,372,036,854,775,807
+    [MEMORY] ctx_id=        UNEXPECTED_IN_500 hold_bytes=    245,268,480 limit= 9,223,372,036,854,775,807
+    ```
+  </Accordion>
+  <Accordion title="prio (allocation priority)">
+    Two priorities are supported: `Normal` (default) and `High`. High-priority allocations can draw from the reserved memory pool controlled by the `memory_reserved` configuration item. See `AChunkMgr::update_hold` and `enum ObAllocPrio` in `alloc_struct.h` for details.
+  </Accordion>
+</AccordionGroup>
+
+## `OB_NEW` / `OB_DELETE` — C++ object allocation macros
+
+`OB_NEW` and `OB_DELETE` wrap `ob_malloc` and `ob_free` while calling the constructor and destructor respectively. Use these instead of `new`/`delete` so that every object allocation is tagged.
+
+<Tabs>
+  <Tab title="Label-based">
+    ```cpp
+    /// T is the type, label is the memory label and it can be a const string
+    #define OB_NEW(T, label, ...)
+    #define OB_NEW_ALIGN32(T, label, ...)
+    #define OB_DELETE(T, label, ptr)
+    #define OB_DELETE_ALIGN32(T, label, ptr)
+    ```
+
+    Example:
+
+    ```cpp
+    MyObj *obj = OB_NEW(MyObj, "MyLabel", constructor_arg1, constructor_arg2);
+    // ... use obj ...
+    OB_DELETE(MyObj, "MyLabel", obj);
+    ```
+  </Tab>
+  <Tab title="Pool-based (OB_NEWx)">
+    `OB_NEWx` accepts a pool allocator instead of a label string, letting you allocate from an arena or another custom allocator:
+
+    ```cpp
+    /// T is the type, pool is the memory pool allocator
+    #define OB_NEWx(T, pool, ...)
+    #define OB_DELETEx(T, pool, ptr)
+    ```
+
+    Example:
+
+    ```cpp
+    ObArenaAllocator arena;
+    MyObj *obj = OB_NEWx(MyObj, &arena, constructor_arg);
+    // arena owns the memory; OB_DELETEx calls destructor but arena reclaims memory on reset
+    OB_DELETEx(MyObj, &arena, obj);
+    ```
+  </Tab>
+</Tabs>
+
+## `ObArenaAllocator` — batch allocation for request lifetime
+
+`ObArenaAllocator` (defined in `page_arena.h`) is optimized for scenarios where many small allocations share the same lifetime — typically a single SQL request. The key property is that individual `free` calls are **no-ops**: memory is only reclaimed when `reset()` is called or the allocator is destroyed.
+
+This design trades the ability to free individual objects for near-zero allocation overhead and guaranteed freedom from per-object leaks. In OceanBase's codebase, it is intentional and expected to see memory allocated from an arena with no corresponding free call.
+
+```cpp
+ObArenaAllocator arena(ObModIds::OB_SQL_EXECUTOR);
+
+// Allocate many small objects during request processing
+char *buf1 = static_cast<char *>(arena.alloc(128));
+char *buf2 = static_cast<char *>(arena.alloc(256));
+MyObj *obj  = OB_NEWx(MyObj, &arena);
+
+// All memory released at once when the request finishes
+arena.reset();
+```
+
+<Info>
+  `reuse()` is a lighter-weight alternative to `reset()`. It retains the underlying memory pages but logically clears their contents, avoiding the overhead of returning pages to the OS and re-faulting them on the next request.
+</Info>
+
+## Object lifecycle conventions: `init` / `destroy` / `reset` / `reuse`
+
+OceanBase objects follow a consistent four-stage lifecycle:
+
+| Method | Purpose |
+|--------|---------|
+| Constructor | Minimal initialization only — set pointers to `nullptr`, zero primitives. No heap allocation. |
+| `init(...)` | Full initialization, resource acquisition. Returns `int` error code. |
+| `reset()` | Restore state to post-constructor / post-`init` baseline. Releases resources. Equivalent to `destroy` + lightweight re-init. |
+| `reuse()` | Lightweight reset that retains expensive resources (e.g., allocated pages) for reuse. |
+| `destroy()` | Release all resources. Symmetric with `init`. |
+
+## `SMART_VAR` / `HEAP_VAR` — large local variables
+
+`SMART_VAR` declares a local variable that uses stack memory when possible and falls back to heap allocation automatically:
+
+```cpp
+SMART_VAR(Type, Name, Args...) {
+  // use Name here
+}
+```
+
+Allocation stays on the stack when:
+
+```cpp
+sizeof(T) < 8K || (stack_used < 256K && stack_free > sizeof(T) + 64K)
+```
+
+`HEAP_VAR` is identical except that it always allocates from the heap.
+
+<Note>
+  `SMART_VAR` exists to address historical code patterns with oversized stack frames. For new code, prefer refactoring to avoid large local variables rather than relying on `SMART_VAR`.
+</Note>
+
+## `SMART_CALL` — safe recursion on small stacks
+
+`SMART_CALL` wraps a recursive function call and transparently extends the thread stack when remaining space is insufficient:
+
+```cpp
+SMART_CALL(func(args...))
+```
+
+Key constraints:
+
+- `func` must return `int` (OceanBase error code).
+- `SMART_CALL` itself returns `int` — check its return value.
+- Stack expansions of 2 MB each, up to a hard limit of 10 MB total.
+- Overhead compared to a direct call is one `check_stack_overflow` probe.

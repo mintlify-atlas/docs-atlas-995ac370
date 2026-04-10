@@ -1,0 +1,118 @@
+---
+title: "SQL Engine: Parsing, Optimization, and Execution"
+description: "OceanBase's SQL engine handles query parsing, cost-based optimization, plan caching, and distributed execution across nodes in the cluster."
+---
+
+OceanBase's SQL engine takes a SQL statement and transforms it through a series of stages before executing it, potentially across multiple nodes in the cluster. The main entry point for this pipeline is `src/sql/ob_sql.h`, which coordinates the stages from text parsing through physical plan generation and execution. Each stage is implemented as an independent subsystem under `src/sql/`, making the engine modular and testable.
+
+## SQL processing pipeline
+
+A SQL statement passes through six major stages before results are returned to the client:
+
+<CardGroup cols={2}>
+  <Card title="1. Parser" icon="code">
+    Converts the raw SQL text into an abstract syntax tree (AST). Handles both MySQL and Oracle dialect syntax. Implemented in `src/sql/parser/`.
+  </Card>
+  <Card title="2. Resolver" icon="search">
+    Resolves names in the AST against the schema — tables, columns, functions, privileges. Produces a logical plan tree. Implemented in `src/sql/resolver/`.
+  </Card>
+  <Card title="3. Rewriter" icon="arrows-rotate">
+    Applies rule-based transformations to the logical plan — subquery unnesting, predicate pushdown, view merging, and other rewrites. Implemented in `src/sql/rewrite/`.
+  </Card>
+  <Card title="4. Optimizer" icon="sliders">
+    Applies cost-based optimization to select the best physical plan. Evaluates join orders, access paths, and distribution strategies. Implemented in `src/sql/optimizer/`.
+  </Card>
+  <Card title="5. Code generator" icon="microchip">
+    Translates the chosen physical plan into an executable operator tree. Implemented in `src/sql/code_generator/`.
+  </Card>
+  <Card title="6. Executor" icon="play">
+    Runs the operator tree. For distributed queries, coordinates execution across multiple OBServer nodes via the Data Access Service (DAS) and the Distributed Task Layer (DTL). Implemented in `src/sql/executor/`.
+  </Card>
+</CardGroup>
+
+## Parser
+
+The parser (`src/sql/parser/`) converts SQL text into a parse tree. OceanBase supports both MySQL-compatible and Oracle-compatible syntax, and the parser handles dialect differences at this stage. The AST produced by the parser is a pure syntactic representation — name resolution has not yet happened.
+
+## Resolver
+
+The resolver (`src/sql/resolver/`) walks the parse tree and resolves every identifier against the current schema, session, and privilege context. It produces a logical plan made up of typed relational algebra nodes. The resolver is organized into sub-packages by statement category:
+
+| Sub-package | Handles |
+|---|---|
+| `resolver/dml/` | SELECT, INSERT, UPDATE, DELETE, MERGE |
+| `resolver/ddl/` | CREATE, ALTER, DROP (tables, indexes, views, etc.) |
+| `resolver/dcl/` | GRANT, REVOKE, privilege management |
+| `resolver/cmd/` | SET, SHOW, administrative commands |
+| `resolver/tcl/` | BEGIN, COMMIT, ROLLBACK, savepoints |
+| `resolver/expr/` | Expression nodes (functions, operators, literals) |
+
+## Rewriter
+
+The rewriter (`src/sql/rewrite/`) applies a sequence of rule-based transformations to simplify and improve the logical plan before cost estimation. Typical transformations include:
+
+- Subquery unnesting (converting correlated subqueries into joins)
+- Predicate pushdown (moving filters closer to the data source)
+- View merging (inlining simple views to expose more optimization opportunities)
+- Constant folding and redundant expression elimination
+
+Applying these transformations before the optimizer reduces the search space and often reveals opportunities that cost-based search alone would miss.
+
+## Optimizer
+
+The optimizer (`src/sql/optimizer/`) is OceanBase's cost-based query planner. It receives the rewritten logical plan and explores the space of equivalent physical plans, using statistics and cost models to select the lowest-cost option. Key decisions made by the optimizer include:
+
+| Decision | Description |
+|---|---|
+| Access path | Full table scan vs. index scan; which index to use |
+| Join order | The sequence in which relations are joined |
+| Join algorithm | Nested-loop join, hash join, merge join |
+| Distribution strategy | Partition-wise join, broadcast, repartition |
+| Parallelism | Whether to use parallel query execution |
+
+The optimizer emits a physical plan that specifies not just the operators, but also where each operator runs — on the coordinator node, or pushed down to remote partition nodes.
+
+<Info>
+OceanBase's optimizer is aware of data distribution. When joins are performed on partition keys with matching partition schemes, the optimizer can generate a partition-wise join that requires no data shuffling between nodes.
+</Info>
+
+## Plan cache
+
+To avoid re-parsing and re-optimizing identical statements, OceanBase caches physical plans in a **plan cache** (`src/sql/plan_cache/`). On the next execution of a parameterized statement, the engine looks up the cached plan by normalized SQL text and executes it directly, skipping the parser-through-optimizer stages.
+
+The plan cache is tenant-scoped and includes logic for plan invalidation when schema changes or statistics updates make a cached plan stale.
+
+<Note>
+OceanBase also supports a **SQL Plan Management (SPM)** subsystem (`src/sql/spm/`) that persists accepted baseline plans and prevents plan regression after optimizer or statistics changes.
+</Note>
+
+## Code generator and executor
+
+The code generator (`src/sql/code_generator/`) transforms the optimizer's physical plan into a tree of executable operators. Each operator implements a standard iterator interface: `open()`, `get_next_row()`, and `close()`.
+
+The executor (`src/sql/executor/`) drives this operator tree. For distributed queries, it works in concert with two additional subsystems:
+
+<CardGroup cols={2}>
+  <Card title="DAS — Data Access Service" icon="database">
+    `src/sql/das/` handles partition lookup and routing for table access operators. It abstracts away whether a partition is local or remote.
+  </Card>
+  <Card title="DTL — Distributed Task Layer" icon="network-wired">
+    `src/sql/dtl/` manages inter-node data exchange channels (shuffle, broadcast) used during distributed joins and aggregations.
+  </Card>
+</CardGroup>
+
+The engine subsystem (`src/sql/engine/`) contains the concrete operator implementations, organized by type:
+
+| Sub-package | Operators |
+|---|---|
+| `engine/basic/` | Table scan, values, limit, material |
+| `engine/join/` | Nested-loop join, hash join, merge join |
+| `engine/aggregate/` | Hash aggregate, merge aggregate, window functions |
+| `engine/sort/` | Sort, top-N |
+| `engine/dml/` | Insert, update, delete, merge |
+| `engine/expr/` | Expression evaluation and vectorized operators |
+| `engine/set/` | UNION, INTERSECT, EXCEPT |
+
+## Stored procedures
+
+OceanBase includes a PL (Procedural Language) engine (`src/pl/`) that supports stored procedures and functions in both MySQL (`PROCEDURE`, `FUNCTION`) and Oracle PL/SQL syntax. The PL engine compiles procedure bodies into an internal representation and uses the SQL engine for embedded SQL statements. The stored procedure interface is available via `src/sql/ob_spi.h`.

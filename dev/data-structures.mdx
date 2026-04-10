@@ -1,0 +1,441 @@
+---
+title: "OceanBase Custom Containers: Arrays, Maps, and Lists"
+description: "OceanBase provides custom C++ containers instead of STL: ObArray, ObSEArray, ObHashMap, ObLinkHashMap, ObString, and ObDList with explicit memory control."
+---
+
+OceanBase prohibits the use of C++ STL containers throughout its codebase. The reasons are two-fold: OceanBase's memory management routes every allocation through `ob_malloc` so that memory is attributed to a tenant and a context, and OceanBase's interface style requires every mutating operation to return an `int` error code rather than throwing an exception. This document covers the containers you will encounter most often: `ObString` for immutable string views, the `ObIArray` family for dynamic arrays, `ObHashMap` and `ObLinkHashMap` for key-value lookup, and `ObList` / `ObDList` for linked structures.
+
+<Note>
+  `std::pair` is not a container and is permitted in OceanBase code. Some legacy container code still exists in the repository but is no longer recommended.
+</Note>
+
+## `ObString` — non-owning string view
+
+`ObString` (defined in `ob_string.h`) is a lightweight string descriptor that does **not** own or manage its underlying buffer. The buffer is provided by the caller and its lifetime must exceed that of the `ObString` instance. Critically, `ObString` does not require a null terminator.
+
+The three internal fields are:
+
+```cpp
+char          *ptr_;          /// memory pointer
+obstr_size_t   buffer_size_;  /// Memory buffer length
+obstr_size_t   data_length_;  /// Valid data length
+// obstr_size_t is int32_t
+```
+
+### Key interfaces
+
+```cpp
+/**
+ * Constructor — provide buffer pointer, buffer size, and valid data length.
+ * Derived constructors omit buffer_size when it equals data length.
+ */
+ObString(const obstr_size_t size, const obstr_size_t length, char *ptr);
+
+/** Is this an empty string? */
+bool empty() const;
+
+/** Point this ObString at a new external buffer. */
+void assign_buffer(char *buffer, const obstr_size_t size);
+
+/** Number of valid data bytes (the "string length"). */
+obstr_size_t length() const;
+
+/** Capacity of the underlying buffer. */
+obstr_size_t size() const;
+
+/** Raw data pointer. NOT null-terminated. */
+const char *ptr() const;
+
+/**
+ * Case-insensitive comparison via strncasecmp.
+ * NOTE: strncasecmp treats the data as C strings — be careful with
+ * embedded null bytes.
+ */
+int case_compare(const ObString &obstr) const;
+int case_compare(const char *str) const;
+
+/**
+ * Case-sensitive comparison via memcmp on buffer_size bytes.
+ * Safer than case_compare for binary data.
+ */
+int compare(const ObString &obstr) const;
+int32_t compare(const char *str) const;
+```
+
+## Arrays
+
+All recommended array types inherit from `ObIArray<T>`, which declares a unified interface without tying it to a specific allocator or storage strategy.
+
+### `ObIArray` — common interface
+
+```cpp
+ObIArray();
+ObIArray(T *data, const int64_t count);
+
+/** Append an element. Returns OB_SUCCESS on success. */
+int push_back(const T &obj);
+
+/** Remove the last element. Destructor may not be called — check the subclass. */
+void pop_back();
+
+/** Remove last element and copy it into obj. */
+int pop_back(T &obj);
+
+/** Remove element at index idx. */
+int remove(int64_t idx);
+
+/** Get element at idx. Returns OB_SUCCESS or an error if idx is out of range. */
+int at(int64_t idx, T &obj);
+
+/** Clear all elements (similar to vector::clear). */
+void reset();
+
+/** Lightweight clear — behavior depends on the subclass. */
+void reuse();
+
+/** Release all resources, equivalent to the destructor. */
+void destroy();
+
+/** Reserve capacity without initializing elements. */
+int reserve(int64_t capacity);
+
+/** Reserve capacity and default-initialize elements via the constructor. */
+int prepare_allocate(int64_t capacity);
+
+/** Replace current contents with a copy of another ObIArray. */
+int assign(const ObIArray &other);
+```
+
+### Choosing the right array type
+
+<Tabs>
+  <Tab title="ObArray">
+    `ObArray` manages its own heap memory via a pluggable allocator (default: `ModulePageAllocator`). It grows similarly to `std::vector` — doubling up to `block_size_` (default `OB_MALLOC_NORMAL_BLOCK_SIZE`, ~8 KB) per expansion step.
+
+    ```cpp
+    // Declare with the default allocator
+    ObArray<int64_t> ids;
+    ids.push_back(42);   // returns int
+    ids.push_back(100);
+
+    int64_t val;
+    ids.at(0, val);      // val == 42
+    ```
+
+    Avoid `operator=` — it has no return value to check for allocation failures.
+
+    > Code reference: `ob_array.h`
+  </Tab>
+  <Tab title="ObSEArray">
+    `ObSEArray` adds a `LOCAL_ARRAY_SIZE` template parameter. Elements up to that count are stored in an inline stack buffer, avoiding heap allocation for the common case:
+
+    ```cpp
+    char local_data_buf_[LOCAL_ARRAY_SIZE * sizeof(T)];
+    ```
+
+    When the inline buffer overflows, the array falls back to heap allocation and `local_data_buf_` no longer holds valid data. Choose `LOCAL_ARRAY_SIZE` carefully to avoid frequent spills.
+
+    ```cpp
+    // Inline buffer for up to 4 elements, no heap allocation for small lists
+    ObSEArray<ObTabletID, 4> tablet_ids;
+    tablet_ids.push_back(ObTabletID(1001));
+    ```
+
+    > Code reference: `ob_se_array.h`
+  </Tab>
+  <Tab title="ObFixedArray">
+    `ObFixedArray` has a capacity that is fixed at construction time and cannot grow. Use it when the maximum size is known in advance and you want to avoid dynamic resizing.
+
+    ```cpp
+    ObFixedArray<int, ObIAllocator> fixed_arr(allocator);
+    fixed_arr.init(8);  // capacity of 8 elements
+    fixed_arr.push_back(1);
+    ```
+
+    > Code reference: `ob_fixed_array.h`
+  </Tab>
+</Tabs>
+
+## Maps
+
+### `ObHashMap` — conditionally thread-safe hash map
+
+`ObHashMap` (defined in `ob_hashmap.h`) is the standard key-value map in OceanBase. It uses a bucket array with chaining, and provides per-bucket locking for conditional thread safety.
+
+#### Template parameters
+
+```cpp
+template <class _key_type,
+          class _value_type,
+          class _defendmode = LatchReadWriteDefendMode,
+          class _hashfunc = hash_func<_key_type>,
+          class _equal = equal_to<_key_type>,
+          class _allocer = SimpleAllocer<typename HashMapTypes<_key_type, _value_type>::AllocType>,
+          template <class> class _bucket_array = NormalPointer,
+          class _bucket_allocer = oceanbase::common::ObMalloc,
+          int64_t EXTEND_RATIO = 1>
+class ObHashMap;
+```
+
+- `_defendmode`: selects the per-bucket locking strategy. Six modes are available in `ob_hashutils.h`: `LatchReadWriteDefendMode` (default), `ReadWriteDefendMode`, `SpinReadWriteDefendMode`, `SpinMutexDefendMode`, `MultiWriteDefendMode`, and `NoPthreadDefendMode` (no protection).
+- `_allocer` / `_bucket_allocer`: separate allocators for element nodes and the bucket array.
+- `EXTEND_RATIO`: if set to anything other than 1 the map can grow, but expansion is not thread-safe.
+
+#### Key interfaces
+
+```cpp
+/**
+ * Must call create() before use. The constructor does nothing.
+ * bucket_num should be sized to minimize collisions without wasting memory.
+ */
+int create(int64_t bucket_num, const ObMemAttr &bucket_attr, const ObMemAttr &node_attr);
+int create(int64_t bucket_num, const ObMemAttr &bucket_attr);
+int create(int64_t bucket_num,
+           const lib::ObLabel &bucket_label,
+           const lib::ObLabel &node_label = ObModIds::OB_HASH_NODE,
+           uint64_t tenant_id = OB_SERVER_TENANT_ID,
+           uint64_t ctx_id = ObCtxIds::DEFAULT_CTX_ID);
+
+int destroy();
+int clear();   // remove all elements
+int reuse();   // remove all elements (may retain bucket array)
+
+/**
+ * Look up key. Returns OB_SUCCESS if found.
+ * timeout_us: wait this long if the element does not yet exist (see set broadcast).
+ */
+int get_refactored(const _key_type &key, _value_type &value,
+                   const int64_t timeout_us = 0) const;
+
+/**
+ * Insert or update.
+ * flag=0  → do not overwrite if key already exists
+ * flag!=0 → overwrite existing value
+ * broadcast → wake threads blocked in get_refactored with timeout_us
+ */
+template <typename _callback = void>
+int set_refactored(const _key_type &key, const _value_type &value,
+                   int flag = 0, int broadcast = 0,
+                   int overwrite_key = 0, _callback *callback = nullptr);
+
+/**
+ * Iterate all elements.
+ * NOTE: do not insert or delete inside callback — the bucket lock is held.
+ */
+template<class _callback>
+int foreach_refactored(_callback &callback) const;
+
+/** Erase by key. Optionally copy the removed value into *value. */
+int erase_refactored(const _key_type &key, _value_type *value = NULL);
+
+/** Insert if absent; otherwise invoke callback to update. */
+template <class _callback>
+int set_or_update(const _key_type &key, const _value_type &value, _callback &callback);
+
+/** Access value in-place under write lock. No copy required. */
+template <class _callback>
+int atomic_refactored(const _key_type &key, _callback &callback);
+
+/** Read value in-place under write lock. No copy required. */
+template <class _callback>
+int read_atomic(const _key_type &key, _callback &callback);
+```
+
+<CodeGroup>
+
+```cpp basic usage
+ObHashMap<int64_t, ObString> id_map;
+id_map.create(1024, "IdMap", "IdMapNode");
+
+ObString name("Alice");
+id_map.set_refactored(42, name);
+
+ObString result;
+if (OB_SUCC(id_map.get_refactored(42, result))) {
+  // result now holds "Alice"
+}
+
+id_map.erase_refactored(42);
+id_map.destroy();
+```
+
+```cpp foreach traversal
+struct PrintCallback {
+  int operator()(common::hash::HashMapPair<int64_t, ObString> &entry) {
+    // entry.first is the key, entry.second is the value
+    return OB_SUCCESS;
+  }
+};
+
+PrintCallback cb;
+id_map.foreach_refactored(cb);
+```
+
+</CodeGroup>
+
+### `ObLinkHashMap` — lock-free, expansion-safe hash map
+
+`ObLinkHashMap` is a lock-free hash map that is safe for concurrent reads, writes, and capacity changes. It uses a retirement station to defer memory reclamation, which means nodes are not freed immediately — keep keys small to limit memory overhead.
+
+```cpp
+template<typename Key,
+         typename Value,        // must inherit from LinkHashValue
+         typename AllocHandle = AllocHandle<Key, Value>,
+         typename RefHandle = RefHandle,
+         int64_t SHRINK_THRESHOLD = 8>
+class ObLinkHashMap;
+```
+
+#### Key interfaces and usage rules
+
+```cpp
+int64_t size() const;
+
+/**
+ * Insert and return a reference-counted pointer.
+ * You MUST call revert(value) after a successful insert_and_get.
+ */
+int insert_and_get(const Key &key, Value *value);
+
+/** Delete the element with the given key. */
+int del(const Key &key);
+
+/**
+ * Get a reference-counted pointer to the value.
+ * You MUST call revert(value) after a successful get.
+ */
+int get(const Key &key, Value *&value);
+
+/** Release the reference returned by get() or insert_and_get(). Thread-safe. */
+void revert(Value *value);
+
+/** Returns OB_ENTRY_EXIST if the key is present. */
+int contains_key(const Key &key);
+
+/**
+ * Iterate all elements.
+ * fn signature: bool fn(Key &key, Value *value)
+ * Return false from fn to stop iteration.
+ */
+template <typename Function> int for_each(Function &fn);
+
+/**
+ * Conditionally delete elements.
+ * fn signature: bool fn(Key &key, Value *value)
+ * Return true from fn to delete the element.
+ */
+template <typename Function> int remove_if(Function &fn);
+```
+
+<Warning>
+  Always call `revert(value)` after every successful `get()` or `insert_and_get()`. Omitting it leaks the reference count and prevents memory reclamation.
+</Warning>
+
+## Lists
+
+### `ObList` — circular doubly-linked list
+
+`ObList` (defined in `ob_list.h`) is an allocator-aware circular doubly-linked list. The allocator is passed to the constructor; `ObList` copies elements into internally managed nodes.
+
+```cpp
+template <class T, class Allocator = ObMalloc>
+class ObList;
+
+ObList(Allocator &allocator);
+
+int push_back(const value_type &value);
+int push_front(const value_type &value);
+int pop_back();
+int pop_front(value_type &value);
+int pop_front();
+int insert(iterator iter, const value_type &value);
+int erase(iterator iter);
+int erase(const value_type &value);  // removes first matching element
+
+T       &get_first();
+const T &get_first() const;
+T       &get_last();
+
+iterator       begin();
+const_iterator begin() const;
+iterator       end();
+const_iterator end() const;
+
+void    clear();
+bool    empty() const;
+int64_t size() const;
+```
+
+<Note>
+  `pop_back()` and similar removal methods do **not** call the element destructor. Inspect the specific implementation for objects that manage resources.
+</Note>
+
+### `ObDList` — intrusive doubly-linked list
+
+`ObDList` (defined in `ob_dlist.h`) is an intrusive list: nodes carry their own `prev`/`next` pointers and are owned entirely by the caller. `ObDList` itself allocates nothing.
+
+```cpp
+template <typename DLinkNode>
+class ObDList;
+
+int      move(ObDList &list);     // move all elements to list
+DLinkNode *get_header();
+DLinkNode *get_last();
+const DLinkNode *get_first() const;
+
+bool add_last(DLinkNode *e);
+bool add_first(DLinkNode *e);
+bool add_before(const DLinkNode *pos, DLinkNode *e);
+
+bool move_to_first(DLinkNode *e);
+bool move_to_last(DLinkNode *e);
+
+DLinkNode *remove_last();
+DLinkNode *remove_first();
+DLinkNode *remove(DLinkNode *e);
+
+void clear();
+void push_range(ObDList<DLinkNode> &range);
+void pop_range(int32_t num, ObDList<DLinkNode> &range);
+
+bool    is_empty() const;
+int32_t get_size() const;
+```
+
+OceanBase provides two helper base classes to make `DLinkNode` easy to implement:
+
+<Tabs>
+  <Tab title="ObDLinkNode (wrapping)">
+    The node wraps your object. Access the payload via `get_data()`.
+
+    ```cpp
+    class MyObj { /* ... */ };
+    ObDList<ObDLinkNode<MyObj>> alist;
+
+    ObDLinkNode<MyObj> *anode = OB_NEW(ObDLinkNode<MyObj>, "MyList");
+    alist.add_last(anode);
+
+    ObDLinkNode<MyObj> *nodep = alist.get_first();
+    MyObj &myobj = nodep->get_data();
+    ```
+  </Tab>
+  <Tab title="ObDLinkDerived (inheriting)">
+    The node inherits from your object. No `get_data()` call required — the node pointer is directly usable as a `MyObj *`.
+
+    ```cpp
+    class MyObj { /* ... */ };
+    ObDList<ObDLinkDerived<MyObj>> alist;
+
+    ObDLinkDerived<MyObj> *anode = OB_NEW(ObDLinkDerived<MyObj>, "MyList");
+    alist.add_last(anode);
+
+    ObDLinkDerived<MyObj> *nodep = alist.get_first();
+    // nodep IS a MyObj* — use it directly
+    nodep->my_method();
+    ```
+  </Tab>
+</Tabs>
+
+<Warning>
+  `ObDList` does not manage node memory. You must free all nodes before calling `clear()` or `reset()`, or you will leak memory.
+</Warning>

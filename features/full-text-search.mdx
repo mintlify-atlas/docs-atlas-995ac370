@@ -1,0 +1,154 @@
+---
+title: "Full-Text Search with Pluggable Tokenizer Parsers"
+description: "OceanBase full-text search supports IK (Chinese), ngram, and whitespace tokenizers. Create FULLTEXT indexes and query with MATCH...AGAINST syntax."
+---
+
+OceanBase supports full-text search (FTS) with a pluggable tokenizer architecture. You create a `FULLTEXT` index on one or more text columns, choose a parser appropriate for your content language, and query using the standard `MATCH ... AGAINST` syntax. The tokenizer system is implemented in `src/storage/fts/` and supports multiple built-in parsers for English, Chinese, and language-agnostic use cases.
+
+## Available parsers
+
+OceanBase ships with five built-in tokenizer parsers. You specify the parser when creating a `FULLTEXT` index using the `WITH PARSER` clause.
+
+| Parser name | Source file | Best for |
+|-------------|-------------|----------|
+| `beng` | `ob_beng_ft_parser.h` | English text — handles stemming, stop words, min/max word length (3–84 chars) |
+| `ik` | `ob_ik_ft_parser.h` | Chinese text — dictionary-based word segmentation using the IK analyzer |
+| `ngram` | `ob_ngram_ft_parser.h` | Language-agnostic — splits text into fixed-length character n-grams |
+| `ngram2` | `ob_ngram2_ft_parser.h` | Variant n-gram implementation for finer-grained tokenization control |
+| `whitespace` | `ob_whitespace_ft_parser.h` | Any language — splits tokens on whitespace boundaries only |
+
+<CardGroup cols={2}>
+  <Card title="English (beng)" icon="font">
+    The built-in English parser (`ObBEngFTParser`) applies English text analysis including stop-word filtering. Word length is constrained to 3–84 characters.
+  </Card>
+  <Card title="Chinese (ik)" icon="language">
+    The IK parser (`ObIKFTParser`) uses a dictionary-based segmentation algorithm with main, quantifier, and stop-word dictionaries. Suitable for Simplified Chinese content.
+  </Card>
+  <Card title="N-gram" icon="grip">
+    The ngram parser (`ObNgramFTParser`) breaks text into overlapping character sequences of fixed length. Works across any language and does not require a dictionary.
+  </Card>
+  <Card title="Whitespace" icon="text-width">
+    The whitespace parser (`ObSpaceFTParser`) splits on whitespace only. Useful for structured identifiers, tags, or any content where your tokens are already space-delimited.
+  </Card>
+</CardGroup>
+
+## Creating a FULLTEXT index
+
+Specify `FULLTEXT` as the index type, list the column or columns to index, and optionally add `WITH PARSER <name>` to choose a tokenizer. If you omit `WITH PARSER`, OceanBase uses the default parser.
+
+<Tabs>
+  <Tab title="English (beng)">
+    ```sql
+    CREATE TABLE articles (
+        article_id  BIGINT PRIMARY KEY AUTO_INCREMENT,
+        title       VARCHAR(512),
+        body        LONGTEXT,
+        FULLTEXT INDEX idx_fts_body (body) WITH PARSER beng
+    );
+    ```
+  </Tab>
+  <Tab title="Chinese (ik)">
+    ```sql
+    CREATE TABLE articles_cn (
+        article_id  BIGINT PRIMARY KEY AUTO_INCREMENT,
+        title       VARCHAR(512),
+        body        LONGTEXT,
+        FULLTEXT INDEX idx_fts_body_cn (body) WITH PARSER ik
+    );
+    ```
+  </Tab>
+  <Tab title="N-gram">
+    ```sql
+    CREATE TABLE products (
+        product_id   BIGINT PRIMARY KEY AUTO_INCREMENT,
+        name         VARCHAR(256),
+        description  TEXT,
+        FULLTEXT INDEX idx_fts_desc (name, description) WITH PARSER ngram
+    );
+    ```
+  </Tab>
+  <Tab title="Whitespace">
+    ```sql
+    CREATE TABLE logs (
+        log_id   BIGINT PRIMARY KEY AUTO_INCREMENT,
+        tags     VARCHAR(1024),
+        FULLTEXT INDEX idx_fts_tags (tags) WITH PARSER whitespace
+    );
+    ```
+  </Tab>
+</Tabs>
+
+You can also add a `FULLTEXT` index to an existing table:
+
+```sql
+ALTER TABLE articles
+    ADD FULLTEXT INDEX idx_fts_title (title) WITH PARSER beng;
+```
+
+## Querying with MATCH...AGAINST
+
+Use `MATCH(column_list) AGAINST (search_string)` in the `WHERE` clause to filter rows, or in the `SELECT` list to retrieve a relevance score.
+
+### Basic keyword search
+
+```sql
+-- Return all articles that mention 'distributed database'
+SELECT article_id, title
+FROM articles
+WHERE MATCH(body) AGAINST ('distributed database');
+```
+
+### Relevance scoring
+
+```sql
+-- Return articles ranked by relevance score
+SELECT
+    article_id,
+    title,
+    MATCH(body) AGAINST ('OceanBase high availability') AS relevance
+FROM articles
+WHERE MATCH(body) AGAINST ('OceanBase high availability')
+ORDER BY relevance DESC
+LIMIT 20;
+```
+
+### Boolean mode search
+
+```sql
+-- Must contain 'distributed', must not contain 'deprecated'
+SELECT article_id, title
+FROM articles
+WHERE MATCH(body) AGAINST ('+distributed -deprecated' IN BOOLEAN MODE);
+```
+
+<Note>
+The columns listed in `MATCH()` must exactly match the columns in a single `FULLTEXT` index on that table. Mixing columns from different indexes in one `MATCH()` expression is not supported.
+</Note>
+
+## Multi-column full-text index
+
+You can create a single `FULLTEXT` index spanning multiple columns. A `MATCH()` against that index searches all indexed columns simultaneously.
+
+```sql
+CREATE TABLE articles (
+    article_id  BIGINT PRIMARY KEY AUTO_INCREMENT,
+    title       VARCHAR(512),
+    body        LONGTEXT,
+    FULLTEXT INDEX idx_fts_all (title, body) WITH PARSER beng
+);
+
+-- Search across both title and body in one query
+SELECT article_id, title
+FROM articles
+WHERE MATCH(title, body) AGAINST ('Paxos consensus protocol');
+```
+
+## Parser implementation details
+
+The FTS subsystem in `src/storage/fts/` is built around the `ObIFTParser` interface. Each parser implements `get_next_token()` to emit tokens and `reuse_parser()` to reinitialize on a new document. The `ObFTParserParam` structure carries parser configuration and is registered at startup via `ob_fts_builtin_parser_register.cpp`.
+
+The IK parser (`ob_ik_ft_parser.h`) loads its dictionaries from `src/storage/fts/dict/` at tenant initialization time and uses an arbitrator (`ob_ik_arbitrator.h`) to resolve ambiguous segmentations.
+
+<Tip>
+For mixed Chinese and English content, the `ik` parser handles Chinese segmentation and falls back to character-level processing for Latin text. For purely English content, `beng` provides stop-word filtering and avoids indexing common English words that add noise to results.
+</Tip>

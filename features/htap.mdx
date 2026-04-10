@@ -1,0 +1,134 @@
+---
+title: "HTAP: Real-Time Analytics on Live Transactional Data"
+description: "OceanBase supports hybrid transactional and analytical processing (HTAP) in a single database, eliminating ETL pipelines and separate analytics clusters."
+---
+
+OceanBase handles both transactional (OLTP) and analytical (OLAP) workloads on the same data set, in the same cluster, at the same time. You do not need a separate data warehouse, ETL pipeline, or replication layer to run analytical queries — your reporting queries run directly against live transactional data.
+
+## What HTAP means in OceanBase
+
+Traditional architectures separate OLTP and OLAP into distinct systems. Data flows from the transactional database into a data warehouse through ETL jobs, introducing latency measured in hours or days. OceanBase eliminates this separation.
+
+In OceanBase, every table is stored using a hybrid storage engine. Row-format storage handles high-throughput transactional writes and point lookups. A columnar store — implemented in `src/storage/column_store/` — accelerates full-table scans, aggregations, and joins that characterize analytical queries. Both storage formats share the same underlying data, so analytical queries always reflect the latest committed transactions.
+
+<CardGroup cols={2}>
+  <Card title="No ETL required" icon="arrow-right-arrow-left">
+    Analytical queries run against live transactional data. No batch jobs, no replication lag.
+  </Card>
+  <Card title="Single cluster" icon="server">
+    OLTP and OLAP workloads share nodes, storage, and memory without a separate analytics cluster.
+  </Card>
+  <Card title="Column store for analytics" icon="table-columns">
+    The column-group (CG) storage layer accelerates scan-heavy analytical queries with column pruning and vectorized execution.
+  </Card>
+  <Card title="Proven at scale" icon="chart-bar">
+    TPC-C 707 million tmpC for transaction throughput; TPC-H 15.26 million QphH at 30,000 GB for analytical workloads.
+  </Card>
+</CardGroup>
+
+## Performance benchmarks
+
+OceanBase holds records in both the TPC-C and TPC-H benchmarks, demonstrating that HTAP performance is not a trade-off between the two workload types.
+
+| Benchmark | Result | Workload type |
+|-----------|--------|---------------|
+| TPC-C | 707 million tmpC | OLTP — high-concurrency transactions |
+| TPC-H | 15.26 million QphH @30000GB | OLAP — complex analytical queries |
+
+## The column store
+
+The column-group storage subsystem (`src/storage/column_store/`) organizes data by column rather than by row. When an analytical query only needs a subset of columns — for example, summing an `amount` column across millions of rows — the column store reads only the relevant column data from disk, skipping all unneeded columns. This reduces I/O and improves cache efficiency significantly compared to a full row scan.
+
+Key components in the column store:
+
+- `ob_cg_scanner` — column-group scanner for sequential reads
+- `ob_cg_aggregated_scanner` — pushes aggregation into the storage layer
+- `ob_cg_group_by_scanner` — pushes GROUP BY operations into storage
+- `ob_cg_tile_scanner` — tile-based scanning for vectorized execution
+- `ob_co_merge_dag` — column-oriented compaction for maintaining the columnar layout
+
+<Note>
+You do not need to choose between row and column storage when creating a table. OceanBase maintains both formats transparently. The query optimizer selects the appropriate storage layout at runtime based on the query access pattern.
+</Note>
+
+## Example: analytical queries on transactional tables
+
+The following examples show analytical SQL patterns running directly against tables that also serve transactional workloads. No schema changes or special configuration are required.
+
+### Aggregation over a transactional table
+
+```sql
+-- Real-time revenue summary, running against live order data
+SELECT
+    DATE(created_at)     AS order_date,
+    COUNT(*)             AS order_count,
+    SUM(amount)          AS total_revenue,
+    AVG(amount)          AS avg_order_value
+FROM orders
+WHERE created_at >= NOW() - INTERVAL 30 DAY
+GROUP BY DATE(created_at)
+ORDER BY order_date DESC;
+```
+
+### Multi-table analytical join
+
+```sql
+-- Top customers by spend in the current quarter
+SELECT
+    c.customer_id,
+    c.name,
+    SUM(o.amount) AS total_spend
+FROM customers c
+JOIN orders o ON c.customer_id = o.customer_id
+WHERE o.created_at >= DATE_FORMAT(NOW(), '%Y-%m-01')
+GROUP BY c.customer_id, c.name
+ORDER BY total_spend DESC
+LIMIT 20;
+```
+
+### Window function on live data
+
+```sql
+-- Running total per customer, computed on the latest committed data
+SELECT
+    customer_id,
+    order_id,
+    amount,
+    SUM(amount) OVER (
+        PARTITION BY customer_id
+        ORDER BY created_at
+        ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
+    ) AS running_total
+FROM orders
+ORDER BY customer_id, created_at;
+```
+
+<Tabs>
+  <Tab title="OLTP pattern">
+    ```sql
+    -- High-concurrency point lookup — uses row storage
+    SELECT order_id, status, amount
+    FROM orders
+    WHERE order_id = 100042;
+    ```
+  </Tab>
+  <Tab title="OLAP pattern">
+    ```sql
+    -- Full-table aggregation — routed to column store
+    SELECT
+        status,
+        COUNT(*) AS count,
+        SUM(amount) AS total
+    FROM orders
+    GROUP BY status;
+    ```
+  </Tab>
+</Tabs>
+
+## How OceanBase routes queries
+
+The SQL optimizer in each OBServer node analyzes the query access pattern at plan compilation time. Queries that scan a large fraction of a table and apply aggregations or GROUP BY are routed to the column store. Queries that access rows by primary key or a narrow index range use the row store. Both code paths access the same physical data through the same storage engine — the routing is transparent to the application.
+
+<Tip>
+You can inspect the execution plan with `EXPLAIN` to see whether a query uses column-group scanning (`COL_TABLE_SCAN`) or a standard row scan (`TABLE_SCAN`).
+</Tip>

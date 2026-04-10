@@ -1,0 +1,259 @@
+---
+title: "Logging in OceanBase: Macros, Levels, and Trace IDs"
+description: "OceanBase uses structured logging macros (LOG_DEBUG, LOG_INFO, LOG_WARN, LOG_ERROR) with trace IDs, module tags, and runtime log level control."
+---
+
+OceanBase uses a structured logging system instead of `fprintf` or C++ stream-style output. Every log statement is expressed as a message string followed by a list of key-value pairs, each produced by a compact macro. This approach eliminates format string mismatches, allows the runtime to serialize values by type without explicit casts, and produces machine-parseable output that carries a per-request trace ID, a module tag, and a thread identifier in every line.
+
+## Log files
+
+System logs are written to the `log/` subdirectory under the observer's home path.
+
+| File | Content |
+|------|---------|
+| `observer.log[.wf]` | General logs (queries, warnings, system events) |
+| `rootservice.log[.wf]` | RootService module (global DDL, cluster coordination) |
+| `election.log[.wf]` | Leader election logs |
+| `trace.log` | Full-link tracing (no `.wf` counterpart) |
+
+Files with the `.wf` suffix contain only `WARN`-level and above entries. Every time a new log file is created, a header line is written with node address, observer version, revision, and OS information:
+
+```txt
+[2023-12-26 13:15:58.612579] INFO  New syslog file info: [address: "127.0.0.1:2882", observer version: OceanBase_CE 4.2.1.1, revision: 101010012023111012-2f6924cd5a576f09d6e7f212fac83f1a15ff531a, sysname: Linux, os release: 3.10.0-327.ali2019.alios7.x86_64, machine: x86_64, tz GMT offset: 08:00]
+```
+
+## Log levels
+
+| Level | Macro | Purpose |
+|-------|-------|---------|
+| DEBUG | `LOG_DEBUG` | Developer debug output |
+| TRACE | `LOG_TRACE` | Request-level incident tracing |
+| INFO | `LOG_INFO` | System state changes |
+| WARN | `LOG_DBA_WARN` | For DBAs — observer can serve requests but behaves unexpectedly |
+| ERROR | `LOG_DBA_ERROR` | For DBAs — observer cannot serve requests, needs intervention |
+| WDIAG | `LOG_WARN` | Warning Diagnosis — expected errors, function return failures |
+| EDIAG | `LOG_ERROR` | Error Diagnosis — unexpected logic errors, usually OceanBase bugs |
+
+`LOG_WARN` and `LOG_ERROR` map to `WDIAG` and `EDIAG` respectively. This separation lets DBAs filter for the small subset of `LOG_DBA_WARN` / `LOG_DBA_ERROR` entries that require operational action, while developers can find the full diagnostic picture in `WDIAG` / `EDIAG`.
+
+### Setting the log level
+
+<Tabs>
+  <Tab title="SQL command (runtime)">
+    ```sql
+    ALTER SYSTEM SET syslog_level='DEBUG';
+    -- or via session variable:
+    SET ob_log_level=debug;
+    ```
+  </Tab>
+  <Tab title="SQL hint (per request)">
+    ```sql
+    SELECT /*+ log_level("ERROR") */ * FROM foo;
+    -- Limit to a specific module:
+    SELECT /*+ log_level("SHARE.SCHEMA:ERROR") */ * FROM foo;
+    ```
+  </Tab>
+  <Tab title="Startup configuration">
+    Set `syslog_level` in the configuration file or on the command line before starting the observer. Valid values: `DEBUG`, `TRACE`, `WDIAG`, `EDIAG`, `INFO`, `WARN`, `ERROR`.
+  </Tab>
+</Tabs>
+
+## Writing log statements
+
+OceanBase log macros take a message string followed by zero or more key-value arguments. There are no format specifiers — the type of each value is detected automatically.
+
+```cpp
+LOG_INFO("start stmt", K(ret),
+             K(auto_commit),
+             K(session_id),
+             K(snapshot),
+             K(savepoint),
+             KPC(tx_desc),
+             K(plan_type),
+             K(stmt_type),
+             K(has_for_update),
+             K(query_start_time),
+             K(use_das),
+             K(nested_level),
+             KPC(session),
+             K(plan),
+             "consistency_level_in_plan_ctx", plan_ctx->get_consistency_level(),
+             K(trans_result));
+```
+
+The `K(ret)` macro expands to `"ret", ret`. The runtime converts the value to a string and emits `ret=0` in the log. Passing a raw string-value pair like `"consistency_level_in_plan_ctx", plan_ctx->get_consistency_level()` works identically.
+
+### Log parameter macros
+
+| Macro | Example | Expansion / behavior |
+|-------|---------|----------------------|
+| `K` | `K(ret)` | `"ret", ret` — works for scalars and objects with `TO_STRING_KV` |
+| `K_` | `K_(consistency_level)` | `"consistency_level", consistency_level_` — appends `_` for member variables |
+| `KR` | `KR(ret)` | Prints both the numeric value and the error name string via `ob_error_name` |
+| `KCSTRING` | `KCSTRING(name)` | Explicitly treats `const char *` as a C string |
+| `KP` | `KP(plan)` | Prints a pointer in hexadecimal |
+| `KPC` | `KPC(session)` | Dereferences a pointer; prints `"NULL"` if the pointer is null |
+| `KTIME` | `KTIME(cur_time)` | Converts a microsecond timestamp to a human-readable string |
+| `KTIMERANGE` | `KTIMERANGE(t, HOUR, SECOND)` | Timestamp substring (hour through second) |
+| `KPHEX` | `KPHEX(buf, 20)` | Hexadecimal dump of `buf` for 20 bytes |
+| `KERRMSG` | `KERRMSG` | System `errno` string |
+| `KERRNOMSG` | `KERRNOMSG(2)` | System error string for the given error number |
+
+Macro definitions live in `ob_log_module.h`.
+
+### Making objects printable
+
+For custom classes, implement `TO_STRING_KV` so that `K(obj)` works:
+
+```cpp
+class ObTxReadSnapshot {
+   // ...
+   TO_STRING_KV(KP(this),
+               K_(valid),
+               K_(source),
+               K_(core),
+               K_(uncertain_bound),
+               K_(snapshot_lsid),
+               K_(parts));
+};
+```
+
+`TO_STRING_KV` is a macro (defined in `ob_print_utils.h`) that serializes the listed fields into a buffer. Any object that implements it can be passed directly to `K()` in a log statement.
+
+## Log format
+
+The output from the `LOG_INFO("start stmt", ...)` call above looks like:
+
+```txt
+[2023-12-11 18:00:55.711877] INFO  [SQL.EXE] start_stmt (ob_sql_trans_control.cpp:619)
+[99178][T1004_TeRec][T1003][YD9F97F000001-00060C36119D4757-0-0] [lt=15]
+start stmt(ret=0, auto_commit=true, session_id=1, ...)
+```
+
+| Field | Example | Description |
+|-------|---------|-------------|
+| Time | `[2023-12-11 18:00:55.711877]` | Local time in microseconds |
+| Level | `INFO` | Log level |
+| Module | `[SQL.EXE]` | Module tag (main module + submodule) |
+| Function | `start_stmt` | C++ function name |
+| Location | `(ob_sql_trans_control.cpp:619)` | Source file and line |
+| Thread ID | `[99178]` | OS thread ID (cached from `__NR_gettid`) |
+| Thread name | `[T1004_TeRec]` | Set via `set_thread_name`; visible in `top` |
+| Tenant ID | `[T1003]` | Tenant executing this log statement |
+| Trace ID | `[YD9F97F000001-00060C36119D4757-0-0]` | Unique ID for the originating SQL request |
+| Log cost | `[lt=15]` | Microseconds to print the previous log line |
+| Message | `start stmt(...)` | Message string and all key-value pairs |
+
+## Module tags
+
+Every source file declares its log module with:
+
+```cpp
+#define USING_LOG_PREFIX SQL_EXE
+```
+
+All `LOG_*` calls in that file (including those in headers included from it) will carry the `[SQL.EXE]` tag. To override the module for a specific call, use:
+
+```cpp
+OB_MOD_LOG(parMod, level, info_string, args...)
+OB_SUB_MOD_LOG(parMod, subMod, level, info_string, args...)
+```
+
+Module definitions use `LOG_MOD_BEGIN` and `DEFINE_LOG_SUB_MOD` in `ob_log_module.h`.
+
+## Trace IDs
+
+Every SQL request carries a trace ID that is propagated through all log statements generated during its execution. To retrieve the trace ID of the last SQL you ran:
+
+```sql
+SELECT last_trace_id();
+```
+
+Use the returned value to `grep` the observer log for all entries from that request:
+
+```bash
+grep 'YD9F97F000001-00060C36119D4757-0-0' /path/to/observer.log
+```
+
+## Log configuration parameters
+
+All parameters are cluster-level and take effect dynamically.
+
+| Parameter | Default | Description |
+|-----------|---------|-------------|
+| `syslog_level` | `WDIAG` | Minimum level to emit (`DEBUG`, `TRACE`, `WDIAG`, `EDIAG`, `INFO`, `WARN`, `ERROR`) |
+| `enable_async_syslog` | `True` | Write logs asynchronously for lower latency impact |
+| `syslog_io_bandwidth_limit` | `30MB` | Maximum disk bandwidth consumed by logging |
+| `diag_syslog_per_error_limit` | `200` | Maximum WDIAG entries per error code per second |
+| `enable_syslog_recycle` | `False` | Delete oldest log files when count exceeds `max_syslog_file_count` |
+| `max_syslog_file_count` | `0` | Cap on number of files per log type (0 = unlimited) |
+| `enable_syslog_wf` | `True` | Duplicate WARN+ entries into `.wf` files |
+
+### Traffic control
+
+If your `LOG_DEBUG` statements are being silently dropped, the log rate limiter is likely the cause. Raise the limits:
+
+```sql
+ALTER SYSTEM SET syslog_io_bandwidth_limit='1G';
+ALTER SYSTEM SET diag_syslog_per_error_limit=1000;
+```
+
+Rate-limited lines are marked with `REACH SYSLOG RATE LIMIT [bandwidth]` and throttled WDIAG lines with `Throttled WDIAG logs in last second`.
+
+### Synchronous logging
+
+To ensure every log line is flushed to disk before the calling thread continues (useful when diagnosing crashes):
+
+```sql
+ALTER SYSTEM SET enable_async_syslog='False';
+```
+
+## Printing call stacks
+
+Use `lbt()` to capture the current call stack as a string and include it in a log statement:
+
+```cpp
+LOG_DEBUG("insert sql generated", K(insert_sql), K(lbt()));
+```
+
+This produces output like:
+
+```txt
+lbt()="0x14371609 0xe4ce783 0x54fd9b6 0x54ebb1b 0x905e62e 0x92a4dc8 0x905df11 0x905dc94 0x13d2278e 0x13d22be3 0x6b10b81 0x6b0f0f7 0x62e2491 0x10ff6409 0x1475f87a 0x10ff6428 0x1475f1c2 0x1476ba83 0x14767fb5 0x14767ae8 0x7ff340250e25 0x7ff33fd0ff1d"
+```
+
+Resolve the addresses to source locations with `addr2line`:
+
+```bash
+addr2line -pCfe ./bin/observer \
+  0x14371609 0xe4ce783 0x54fd9b6 0x54ebb1b 0x905e62e 0x92a4dc8 \
+  0x905df11 0x905dc94 0x13d2278e 0x13d22be3 0x6b10b81 0x6b0f0f7 \
+  0x62e2491 0x10ff6409 0x1475f87a 0x10ff6428 0x1475f1c2 0x1476ba83 \
+  0x14767fb5 0x14767ae8 0x7ff340250e25 0x7ff33fd0ff1d
+```
+
+Example resolved output:
+
+```txt
+oceanbase::common::lbt() at /home/distcc/tmp/./deps/oblib/src/lib/utility/ob_backtrace.cpp:130 (discriminator 2)
+operator() at /home/distcc/tmp/./src/sql/session/ob_basic_session_info.cpp:599 (discriminator 2)
+oceanbase::sql::ObBasicSessionInfo::switch_tenant(unsigned long) at /home/distcc/tmp/./src/sql/session/ob_basic_session_info.cpp:604
+oceanbase::observer::ObInnerSQLConnection::switch_tenant(unsigned long) at /home/distcc/tmp/./src/observer/ob_inner_sql_connection.cpp:1813 (discriminator 2)
+...
+oceanbase::lib::Thread::run() at /home/distcc/tmp/./deps/oblib/src/lib/thread/thread.cpp:162
+oceanbase::lib::Thread::__th_start(void*) at /home/distcc/tmp/./deps/oblib/src/lib/thread/thread.cpp:312
+```
+
+## Health logs
+
+OceanBase periodically writes multi-line memory diagnostics to the log. These are useful for tracking down historical memory growth:
+
+```txt
+[2023-12-26 13:15:58.608131] INFO  [LIB] print_usage (ob_tenant_ctx_allocator.cpp:176) [35582][MemDumpTimer][T0][Y0-0000000000000000-0-0] [lt=116]
+[MEMORY] tenant_id=  500 ctx_id=                    GLIBC hold=      4,194,304 used=      1,209,328 limit= 9,223,372,036,854,775,807
+[MEMORY] idle_size=         0 free_size=         0
+[MEMORY] wash_related_chunks=         0 washed_blocks=         0 washed_size=         0
+[MEMORY] hold=        858,240 used=        575,033 count=   3,043 avg_used=            188 block_cnt=      93 chunk_cnt=       2 mod=glibc_malloc
+[MEMORY] hold=        351,088 used=        104,389 count=   3,290 avg_used=             31 block_cnt=      51 chunk_cnt=       1 mod=Buffer
+[MEMORY] hold=      1,209,328 used=        679,422 count=   6,333 avg_used=            107 mod=SUMMARY
+```

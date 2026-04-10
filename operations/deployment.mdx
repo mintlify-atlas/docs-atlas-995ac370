@@ -1,0 +1,227 @@
+---
+title: "Deploy OceanBase: Standalone and Distributed Clusters"
+description: "Deploy OceanBase as a standalone instance or a multi-node distributed cluster using the all-in-one package, Docker, Kubernetes, or manual RPM install."
+---
+
+OceanBase runs on ordinary Linux server clusters using a shared-nothing architecture where each node runs its own SQL engine, storage engine, and transaction engine. You can deploy a single-node instance for development and testing, or a multi-node cluster with multiple availability zones for production workloads. This page walks through three supported deployment methods.
+
+<Warning>
+OceanBase only runs on Linux. Windows and macOS are not supported as deployment targets. For local development on non-Linux machines, use Docker or a Linux virtual machine.
+</Warning>
+
+## System requirements
+
+Before deploying, confirm your environment meets these requirements:
+
+| Requirement | Details |
+|---|---|
+| Operating system | Linux only (CentOS 7/8, Anolis OS, openSUSE, Debian, Ubuntu, RHEL) |
+| Architecture | x86_64 or aarch64 (ARM) |
+| GLIBC version | Check the [toolchain guide](/dev/toolchain) for minimum version |
+| MySQL client | Used to connect after deployment |
+
+## Deployment methods
+
+<Tabs>
+  <Tab title="All-in-one (development)">
+    The all-in-one package uses OceanBase Deployer (`obd`) to spin up a standalone instance with a single command. This is the fastest way to try OceanBase on a Linux machine with internet access.
+
+    <Steps>
+      <Step title="Download and install the all-in-one package">
+        Run the installer script. It downloads the OceanBase components and configures the `obd` tool:
+
+        ```shell
+        bash -c "$(curl -s https://obbusiness-private.oss-cn-shanghai.aliyuncs.com/download-center/opensource/oceanbase-all-in-one/installer.sh)"
+        source ~/.oceanbase-all-in-one/bin/env.sh
+        ```
+      </Step>
+
+      <Step title="Deploy a standalone instance">
+        The `obd demo` command deploys a minimal standalone OceanBase instance using default configuration:
+
+        ```shell
+        obd demo
+        ```
+
+        `obd demo` creates a single-node cluster under `~/oceanbase-all-in-one/` with the `sys` tenant pre-configured. It prints the connection string when it finishes.
+      </Step>
+
+      <Step title="Connect to the instance">
+        Use the MySQL client with the port and credentials printed by `obd demo`:
+
+        ```shell
+        mysql -uroot -h127.0.0.1 -P2881
+        ```
+      </Step>
+    </Steps>
+
+    <Note>
+      `obd demo` is intended for quick evaluation on a single machine. It does not configure high availability or data persistence suitable for production use.
+    </Note>
+  </Tab>
+
+  <Tab title="Docker (testing)">
+    Docker images are available on Docker Hub, Quay, and the GitHub Container Registry. This method is suitable for integration testing and CI environments.
+
+    <Steps>
+      <Step title="Pull and start the container">
+        Start a mini standalone instance. The `MODE=mini` environment variable reduces memory requirements:
+
+        <CodeGroup>
+
+        ```shell Docker Hub
+        docker run -p 2881:2881 --name oceanbase-ce -e MODE=mini -d oceanbase/oceanbase-ce
+        ```
+
+        ```shell Quay.io
+        docker run -p 2881:2881 --name oceanbase-ce -e MODE=mini -d quay.io/oceanbase/oceanbase-ce
+        ```
+
+        ```shell GitHub Container Registry
+        docker run -p 2881:2881 --name oceanbase-ce -e MODE=mini -d ghcr.io/oceanbase/oceanbase-ce
+        ```
+
+        </CodeGroup>
+
+        The container takes up to two minutes to initialize. You can follow initialization progress with `docker logs -f oceanbase-ce`.
+      </Step>
+
+      <Step title="Connect using obclient inside the container">
+        Once the container is healthy, connect to the `sys` tenant as root:
+
+        ```shell
+        docker exec -it oceanbase-ce obclient -h127.0.0.1 -P2881 -uroot
+        ```
+
+        Alternatively, connect from the host using any MySQL-compatible client on port 2881.
+      </Step>
+    </Steps>
+
+    <Warning>
+      The Docker image is designed for testing. It uses a mini configuration with reduced memory allocation and is not intended for production workloads or persistent data.
+    </Warning>
+  </Tab>
+
+  <Tab title="Kubernetes (production)">
+    For production deployments, use `ob-operator` to manage OceanBase clusters on Kubernetes. `ob-operator` handles lifecycle operations including provisioning, scaling, failover, and upgrades.
+
+    <Steps>
+      <Step title="Install ob-operator">
+        Deploy the operator into your Kubernetes cluster. Refer to the [ob-operator quick start guide](https://oceanbase.github.io/ob-operator) for the latest installation instructions and manifests.
+      </Step>
+
+      <Step title="Define your OceanBase cluster resource">
+        Create an `OBCluster` custom resource. A production cluster typically distributes nodes across three zones for high availability:
+
+        ```yaml
+        apiVersion: oceanbase.oceanbase.com/v1alpha1
+        kind: OBCluster
+        metadata:
+          name: ob-cluster
+          namespace: oceanbase
+        spec:
+          clusterName: ob-cluster
+          topology:
+            - zone: zone1
+              replica: 1
+            - zone: zone2
+              replica: 1
+            - zone: zone3
+              replica: 1
+          observer:
+            image: oceanbase/oceanbase-ce:latest
+            resource:
+              cpu: "2"
+              memory: 10Gi
+            storage:
+              dataStorage:
+                size: 50Gi
+              redoLogStorage:
+                size: 50Gi
+              sysLogStorage:
+                size: 10Gi
+        ```
+      </Step>
+
+      <Step title="Apply the resource">
+        ```shell
+        kubectl apply -f obcluster.yaml
+        ```
+
+        Monitor cluster initialization:
+
+        ```shell
+        kubectl get obcluster -n oceanbase -w
+        ```
+      </Step>
+
+      <Step title="Connect via obproxy">
+        `ob-operator` deploys an `OBProxy` service that routes connections to the correct OBServer nodes. Retrieve the service address and connect with any MySQL client.
+      </Step>
+    </Steps>
+  </Tab>
+</Tabs>
+
+## High availability with zones
+
+A production OceanBase cluster is organized into **zones**. Each zone is an independent failure domain — typically a separate data center, rack, or availability zone. OceanBase uses the Multi-Paxos consensus protocol to replicate data across zones.
+
+The standard production topology is **three zones** across three independent data centers. With three zones, the cluster can tolerate the loss of one entire zone with no data loss (RPO = 0) and recovery time under 8 seconds (RTO < 8s).
+
+```
+Zone 1 (DC A)      Zone 2 (DC B)      Zone 3 (DC C)
+  OBServer            OBServer            OBServer
+  [Leader]            [Follower]          [Follower]
+       \                  |                  /
+        \_______  Paxos replication  _______/
+```
+
+Each log stream has a leader replica in one zone and follower replicas in the others. A partition leader handles all write operations and replicates to a quorum of followers before acknowledging the transaction.
+
+<Note>
+A two-zone deployment does not provide automatic failover because Paxos requires a majority (2 of 3 replicas) to commit. Always use an odd number of zones — typically three — for production HA.
+</Note>
+
+## Manual build and deploy (from source)
+
+If you are building OceanBase from source, use the `obd.sh` utility to deploy the compiled binary:
+
+<Steps>
+  <Step title="Build the observer binary">
+    ```shell
+    bash build.sh debug --init --make
+    ```
+  </Step>
+
+  <Step title="Prepare the deployment directory">
+    ```shell
+    ./tools/deploy/obd.sh prepare -p /tmp/obtest
+    ```
+  </Step>
+
+  <Step title="Deploy using a configuration file">
+    The `single.yaml` configuration file in the repository deploys a single-node instance. Check `mysql_port` in that file for the listening port (default: 10000 when deploying as root).
+
+    ```shell
+    ./tools/deploy/obd.sh deploy -c ./tools/deploy/single.yaml
+    ```
+  </Step>
+
+  <Step title="Connect">
+    ```shell
+    mysql -uroot -h127.0.0.1 -P10000
+    ```
+  </Step>
+
+  <Step title="Shut down and clean up">
+    ```shell
+    ./tools/deploy/obd.sh destroy --rm -n single
+    ```
+  </Step>
+</Steps>
+
+## What's next
+
+- [Configure OceanBase](/operations/configuration) — tune system parameters and create tenants
+- [Monitor OceanBase](/operations/monitoring) — use SQL trace and system views
+- [Backup and restore](/operations/backup-restore) — manage backup schedules and recovery

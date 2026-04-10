@@ -1,0 +1,232 @@
+---
+title: "Monitor OceanBase with SQL Trace and System Views"
+description: "Monitor OceanBase query performance using SQL trace, last_trace_id(), SHOW TRACE, and built-in system views for metrics and diagnostics."
+---
+
+OceanBase provides several built-in mechanisms for observing query performance and diagnosing operational issues without external tooling. The primary approaches are SQL trace — which produces a step-by-step breakdown of query execution — and log-based monitoring using trace IDs to correlate log entries across nodes. This page covers both approaches along with the server event history infrastructure.
+
+## SQL trace
+
+SQL trace instruments query execution to record the time spent at each stage of the pipeline: parsing, compilation, optimization, code generation, and execution. It is the first tool to reach for when investigating slow queries.
+
+### Enabling trace
+
+Enable trace for the current session before running the query you want to profile:
+
+```sql
+SET ob_enable_show_trace = 1;
+```
+
+Run the query:
+
+```sql
+SELECT * FROM t, t1 WHERE t.id = t1.id;
+```
+
+### Viewing the trace output
+
+Immediately after the query, retrieve the trace:
+
+```sql
+SHOW TRACE;
+```
+
+Example output:
+
+```
++-------------------------------------------+----------------------------+------------+
+| Operation                                 | StartTime                  | ElapseTime |
++-------------------------------------------+----------------------------+------------+
+| com_query_process                         | 2023-07-06 15:30:49.907532 | 9.547 ms   |
+| └── mpquery_single_stmt                   | 2023-07-06 15:30:49.907552 | 9.506 ms   |
+|     ├── sql_compile                       | 2023-07-06 15:30:49.907615 | 6.605 ms   |
+|     │   ├── pc_get_plan                   | 2023-07-06 15:30:49.907658 | 0.024 ms   |
+|     │   └── hard_parse                    | 2023-07-06 15:30:49.907763 | 6.421 ms   |
+|     │       ├── parse                     | 2023-07-06 15:30:49.907773 | 0.119 ms   |
+|     │       ├── resolve                   | 2023-07-06 15:30:49.907952 | 0.780 ms   |
+|     │       ├── rewrite                   | 2023-07-06 15:30:49.908857 | 1.320 ms   |
+|     │       ├── optimize                  | 2023-07-06 15:30:49.910209 | 3.002 ms   |
+|     │       ├── code_generate             | 2023-07-06 15:30:49.913243 | 0.459 ms   |
+|     │       └── pc_add_plan               | 2023-07-06 15:30:49.914016 | 0.140 ms   |
+|     └── sql_execute                       | 2023-07-06 15:30:49.914239 | 2.675 ms   |
+|         ├── open                          | 2023-07-06 15:30:49.914246 | 0.217 ms   |
+|         ├── response_result               | 2023-07-06 15:30:49.914496 | 1.956 ms   |
+|         │   └── do_local_das_task         | 2023-07-06 15:30:49.914584 | 0.862 ms   |
+|         └── close                         | 2023-07-06 15:30:49.916474 | 0.415 ms   |
+|             ├── close_das_task            | 2023-07-06 15:30:49.916486 | 0.037 ms   |
+|             └── end_transaction           | 2023-07-06 15:30:49.916796 | 0.064 ms   |
++-------------------------------------------+----------------------------+------------+
+18 rows in set (0.01 sec)
+```
+
+Reading the trace output:
+
+- The top-level operation `com_query_process` shows the total wall time for the request (9.547 ms here).
+- `sql_compile` and `sql_execute` are the two major phases. In this example, compile (6.605 ms) dominated over execute (2.675 ms), indicating a hard parse on first execution — `pc_get_plan` returned in 0.024 ms, a cache miss caused a `hard_parse`.
+- `do_local_das_task` under `response_result` is where the storage engine was accessed. A large number here relative to `response_result` points to storage or I/O latency.
+
+### Disabling trace
+
+Disable trace when you no longer need it to avoid per-query overhead:
+
+```sql
+SET ob_enable_show_trace = 0;
+```
+
+## Trace IDs
+
+Every SQL request in OceanBase is assigned a globally unique **trace ID**. The trace ID ties together all log lines produced across every OBServer node that participated in servicing the request.
+
+### Retrieving the last trace ID
+
+After executing a query, retrieve its trace ID with:
+
+```sql
+SELECT last_trace_id();
+```
+
+Example output:
+
+```
++---------------------------------------+
+| last_trace_id()                       |
++---------------------------------------+
+| YD9F97F000001-0005FFB71FCF95C7-0-0    |
++---------------------------------------+
+```
+
+### Using trace IDs in log searches
+
+The trace ID appears in every log line associated with the request. Search the observer log files for the trace ID to collect all related entries across all nodes:
+
+```bash
+grep 'YD9F97F000001-0005FFB71FCF95C7-0-0' /path/to/observer/log/observer.log
+```
+
+A log line with the trace ID visible looks like:
+
+```
+[2023-07-05 16:40:42.635136] INFO  [SQL.EXE] explicit_start_trans (ob_sql_trans_control.cpp:194) [88022][T1003_ArbSer][T1003][YD9F97F000001-0005FFB71FCF95C7-0-0] [lt=42] start_trans(ret=0, tx_id={txid:2118151}, ...)
+```
+
+The trace ID is the fourth bracketed field after the thread ID and tenant ID.
+
+## Log-based monitoring
+
+### Log file locations
+
+OceanBase stores its logs under the `log/` directory inside the observer's home path. There are four main log files:
+
+| File | Contents |
+|---|---|
+| `observer.log` | General logs — query execution, DDL, system events |
+| `observer.log.wf` | WARN level and above only (subset of `observer.log`) |
+| `rootservice.log` | Root service module logs, including global DDL operations |
+| `election.log` | Paxos election and leader change events |
+| `trace.log` | Full link tracking logs (no `.wf` counterpart) |
+
+### Log levels
+
+OceanBase supports the following log levels in order of increasing severity:
+
+| Level | Purpose |
+|---|---|
+| `DEBUG` | Fine-grained developer diagnostics |
+| `TRACE` | Request-level incident tracking |
+| `INFO` | System state changes (starts, stops, leader elections) |
+| `WDIAG` | Diagnostic warnings — expected error paths, return failures |
+| `EDIAG` | Diagnostic errors — unexpected logical errors, likely bugs |
+| `WARN` (`LOG_DBA_WARN`) | DBA-facing: service is degraded but available |
+| `ERROR` (`LOG_DBA_ERROR`) | DBA-facing: service is unavailable, intervention required |
+
+The default cluster-wide log level is `WDIAG`. To investigate a specific request, temporarily raise the level to `DEBUG`:
+
+```sql
+SET ob_log_level = debug;
+```
+
+To apply elevated logging to only one query without changing the session default, use a SQL hint:
+
+```sql
+SELECT /*+ log_level("DEBUG") */ * FROM orders WHERE order_id = 12345;
+```
+
+To target a specific module (e.g., `SQL.EXE` or `SHARE.SCHEMA`):
+
+```sql
+SELECT /*+ log_level("SHARE.SCHEMA:DEBUG") */ * FROM foo;
+```
+
+### Health log output
+
+OceanBase periodically writes memory usage summaries for each module and tenant to `observer.log`. These health logs record allocation statistics that are useful for identifying memory pressure over time:
+
+```
+[MEMORY] tenant_id=500 ctx_id=GLIBC hold=4,194,304 used=1,209,328 limit=9,223,372,036,854,775,807
+[MEMORY] hold=858,240 used=575,033 count=3,043 avg_used=188 block_cnt=93 chunk_cnt=2 mod=glibc_malloc
+```
+
+## Server event history
+
+OceanBase maintains an internal record of significant server events in the `ob_server_event_history_table_operator` subsystem. This table records events such as leader elections, log stream state transitions, and node joins and departures — the same events that appear in `election.log` and `rootservice.log` but queryable via SQL.
+
+Query server events from the `sys` tenant:
+
+```sql
+SELECT gmt_create, svr_ip, event, name1, value1, name2, value2
+FROM oceanbase.__all_server_event_history
+ORDER BY gmt_create DESC
+LIMIT 50;
+```
+
+<Note>
+The `__all_server_event_history` table is accessible from the `sys` tenant. User tenants have access to their own event views under the `information_schema` and `oceanbase` schemas, depending on the OceanBase version.
+</Note>
+
+## Monitoring workflow
+
+The following sequence covers a typical query performance investigation:
+
+<Steps>
+  <Step title="Enable SQL trace and run the slow query">
+    ```sql
+    SET ob_enable_show_trace = 1;
+    -- run the query under investigation
+    SELECT ...;
+    ```
+  </Step>
+
+  <Step title="Capture the trace output">
+    ```sql
+    SHOW TRACE;
+    ```
+
+    Identify which stage — `sql_compile`, `sql_execute`, `do_local_das_task` — consumed the most time.
+  </Step>
+
+  <Step title="Retrieve the trace ID">
+    ```sql
+    SELECT last_trace_id();
+    ```
+  </Step>
+
+  <Step title="Search log files for the trace ID">
+    ```bash
+    grep '<trace_id>' /path/to/log/observer.log | less
+    ```
+
+    If the relevant logs are not appearing, check whether the log level or bandwidth limit is suppressing them:
+
+    ```sql
+    ALTER SYSTEM SET syslog_io_bandwidth_limit = '1G';
+    ALTER SYSTEM SET diag_syslog_per_error_limit = 1000;
+    SET ob_log_level = debug;
+    ```
+  </Step>
+
+  <Step title="Disable trace when done">
+    ```sql
+    SET ob_enable_show_trace = 0;
+    ```
+  </Step>
+</Steps>

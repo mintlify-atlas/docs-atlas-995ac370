@@ -1,0 +1,165 @@
+---
+title: "Multi-Tenancy: Isolated Database Instances in One Cluster"
+description: "OceanBase multi-tenancy lets you run multiple isolated database instances (tenants) in a single cluster with independent CPU, memory, and disk quotas."
+---
+
+OceanBase multi-tenancy lets you create multiple isolated database instances — called tenants — inside a single physical cluster. Each tenant behaves like a fully independent database instance with its own users, schemas, SQL mode, and resource allocation. Applications connected to different tenants cannot see each other's data, and resource contention between tenants is controlled through explicit CPU, memory, and disk quotas.
+
+## Tenant types
+
+OceanBase manages three categories of tenant, as described in the [architecture documentation](/architecture/overview).
+
+<CardGroup cols={3}>
+  <Card title="sys tenant" icon="gear">
+    The system tenant. Pre-created at cluster initialization. Stores cluster metadata: tenant definitions, resource pools, node configuration, and topology. Always in MySQL compatibility mode. Used for cluster administration only.
+  </Card>
+  <Card title="User tenant" icon="user">
+    Your application tenant. You create these explicitly and choose MySQL or Oracle compatibility mode. Each user tenant is isolated from all others in terms of data, users, and SQL execution.
+  </Card>
+  <Card title="Meta tenant" icon="circle-info">
+    Automatically created alongside each user tenant. Stores per-tenant cluster-private data: configuration items, replica locations, log stream status, backup metadata, and merge information. Not directly accessible by applications.
+  </Card>
+</CardGroup>
+
+<Note>
+The Meta tenant is managed automatically by OceanBase. You do not create, configure, or connect to Meta tenants directly. Its lifecycle mirrors the user tenant it belongs to.
+</Note>
+
+## Resource isolation model
+
+Tenant resources are controlled through two constructs: Resource Units and Resource Pools.
+
+### Resource Units
+
+A Resource Unit is a virtual container that runs inside an OBServer process and holds a slice of that node's CPU, memory, and disk. Each observer process can host multiple Resource Units belonging to different tenants.
+
+```sql
+-- Create a resource unit specification
+CREATE RESOURCE UNIT unit_2c4g
+    MAX_CPU = 2,
+    MIN_CPU = 2,
+    MEMORY_SIZE = '4G',
+    MAX_IOPS = 10000,
+    MIN_IOPS = 1000,
+    IOPS_WEIGHT = 100,
+    LOG_DISK_SIZE = '10G';
+```
+
+### Resource Pools
+
+A Resource Pool groups one or more Resource Units and specifies how many units to allocate and in which availability zones to place them.
+
+```sql
+-- Create a resource pool: 1 unit per zone, placed in zone1 and zone2
+CREATE RESOURCE POOL pool_app1
+    UNIT = 'unit_2c4g',
+    UNIT_NUM = 1,
+    ZONE_LIST = ('zone1', 'zone2', 'zone3');
+```
+
+<Tip>
+`UNIT_NUM` controls how many Resource Units of the specified type are created per zone. For a 3-zone cluster with `UNIT_NUM = 1`, the pool contains 3 total units — one per zone.
+</Tip>
+
+## Creating a user tenant
+
+When you create a user tenant, you assign it a resource pool and choose a compatibility mode. OceanBase automatically creates the corresponding Meta tenant.
+
+```sql
+-- Create a MySQL-mode tenant using the resource pool created above
+CREATE TENANT app_tenant
+    RESOURCE_POOL_LIST = ('pool_app1')
+    SET ob_compatibility_mode = 'mysql',
+        ob_tcp_invited_nodes = '%';
+```
+
+After creation, connect to the new tenant and initialize it:
+
+```sql
+-- Connect to the new tenant as its root user
+-- mysql -h 127.0.0.1 -P 2881 -u root@app_tenant
+
+-- Create a database inside the tenant
+CREATE DATABASE appdb;
+
+-- Create an application user
+CREATE USER 'appuser'@'%' IDENTIFIED BY 'secret';
+GRANT ALL PRIVILEGES ON appdb.* TO 'appuser'@'%';
+```
+
+## Viewing tenants and resource pools
+
+```sql
+-- List all tenants (run from the sys tenant)
+SELECT tenant_id, tenant_name, compatibility_mode, status
+FROM oceanbase.DBA_OB_TENANTS;
+
+-- List resource pools
+SELECT resource_pool_id, name, unit_count, unit_config_id, zone_list, tenant_id
+FROM oceanbase.DBA_OB_RESOURCE_POOLS;
+
+-- List resource unit configurations
+SELECT name, max_cpu, min_cpu, memory_size, log_disk_size, max_iops
+FROM oceanbase.DBA_OB_UNIT_CONFIGS;
+```
+
+## Adjusting tenant resources
+
+You can modify a Resource Unit configuration to resize a tenant's allocation without downtime:
+
+```sql
+-- Increase CPU and memory for a unit config
+ALTER RESOURCE UNIT unit_2c4g
+    MAX_CPU = 4,
+    MIN_CPU = 4,
+    MEMORY_SIZE = '8G';
+```
+
+The change propagates to all Resource Units using that configuration, across all zones.
+
+## End-to-end example: provisioning a new tenant
+
+The following example walks through creating a complete tenant from scratch, from resource unit to application user.
+
+```sql
+-- Step 1: Create a resource unit configuration
+CREATE RESOURCE UNIT unit_prod
+    MAX_CPU = 8,
+    MIN_CPU = 4,
+    MEMORY_SIZE = '16G',
+    MAX_IOPS = 50000,
+    MIN_IOPS = 5000,
+    IOPS_WEIGHT = 200,
+    LOG_DISK_SIZE = '50G';
+
+-- Step 2: Create a resource pool spanning all three zones
+CREATE RESOURCE POOL pool_prod
+    UNIT = 'unit_prod',
+    UNIT_NUM = 1,
+    ZONE_LIST = ('zone1', 'zone2', 'zone3');
+
+-- Step 3: Create the tenant
+CREATE TENANT prod_tenant
+    RESOURCE_POOL_LIST = ('pool_prod')
+    SET ob_compatibility_mode = 'mysql',
+        ob_tcp_invited_nodes = '%';
+
+-- Step 4: Connect to the tenant and create an application database
+-- (reconnect: mysql -h 127.0.0.1 -P 2881 -u root@prod_tenant)
+CREATE DATABASE proddb CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;
+
+CREATE USER 'prodapp'@'%' IDENTIFIED BY 'strongpassword';
+GRANT ALL PRIVILEGES ON proddb.* TO 'prodapp'@'%';
+FLUSH PRIVILEGES;
+```
+
+## Dropping a tenant
+
+```sql
+-- Remove a tenant and all its data (irreversible)
+DROP TENANT prod_tenant FORCE;
+```
+
+<Note>
+`DROP TENANT` without `FORCE` marks the tenant for delayed deletion. Use `FORCE` to remove the tenant and its data immediately. Either way, the corresponding Meta tenant is also removed automatically.
+</Note>

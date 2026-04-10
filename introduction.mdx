@@ -1,0 +1,81 @@
+---
+title: "OceanBase: Distributed Database for HTAP and AI Workloads"
+description: "OceanBase is a high-performance distributed relational database with MySQL compatibility, vector search, full-text search, and HTAP support at petabyte scale."
+---
+
+OceanBase Database is a distributed relational database developed by Ant Group, built on a shared-nothing architecture using the Paxos consensus protocol. It supports transactional (OLTP), analytical (OLAP), and AI workloads in a single system — no separate infrastructure required.
+
+<CardGroup cols={2}>
+  <Card title="Quick Start (All-in-One)" icon="rocket" href="/quickstart-all-in-one">
+    Deploy a standalone OceanBase instance in minutes with the all-in-one installer
+  </Card>
+  <Card title="Start with Docker" icon="docker" href="/quickstart-docker">
+    Run OceanBase in a container for local development and testing
+  </Card>
+  <Card title="System Architecture" icon="sitemap" href="/architecture/overview">
+    Understand zones, partitions, log streams, and the OBServer process model
+  </Card>
+  <Card title="Key Features" icon="star" href="/features/htap">
+    Explore HTAP, vector search, full-text search, and multi-tenancy
+  </Card>
+</CardGroup>
+
+## Why OceanBase?
+
+OceanBase is trusted by more than 2,000 customers across financial services, telecom, retail, and internet industries. It powers mission-critical workloads at Ant Group and Alipay, the world's largest payment platform.
+
+<CardGroup cols={2}>
+  <Card title="HTAP Without Extra Cost" icon="chart-mixed" href="/features/htap">
+    Run real-time analytics on live transactional data — no ETL pipelines needed
+  </Card>
+  <Card title="Vector Search" icon="microchip-ai" href="/features/vector-search">
+    Built-in vector indexing for AI applications, recommendation systems, and semantic search
+  </Card>
+  <Card title="Full-Text Search" icon="magnifying-glass" href="/features/full-text-search">
+    IK, ngram, and whitespace tokenizers for rich text search across your data
+  </Card>
+  <Card title="MySQL Compatible" icon="database" href="/features/mysql-compatibility">
+    Migrate from MySQL with minimal application changes — same protocol, same SQL dialect
+  </Card>
+</CardGroup>
+
+## Key metrics
+
+| Metric | Value |
+|--------|-------|
+| TPC-C performance | 707 million tmpC |
+| TPC-H performance | 15.26 million QphH @30000GB |
+| Max cluster size | 1,500 nodes, PB-scale data |
+| High availability | RPO = 0, RTO &lt; 8 seconds |
+| Storage savings | 70–90% reduction via compression |
+
+## Deployment options
+
+<CardGroup cols={3}>
+  <Card title="All-in-One" icon="box" href="/quickstart-all-in-one">
+    Single-command local deployment for development
+  </Card>
+  <Card title="Docker" icon="docker" href="/quickstart-docker">
+    Containerized deployment for any environment
+  </Card>
+  <Card title="Kubernetes" icon="dharmachakra" href="/quickstart-kubernetes">
+    Production-grade deployment with ob-operator
+  </Card>
+</CardGroup>
+
+## For developers
+
+<CardGroup cols={2}>
+  <Card title="Build from Source" icon="hammer" href="/dev/build-and-run">
+    Compile OceanBase from source in debug or release mode
+  </Card>
+  <Card title="Contributing Guide" icon="code-pull-request" href="/dev/contributing">
+    Learn how to contribute code, tests, and documentation
+  </Card>
+  <Card title="Database Internals" icon="gear" href="/dev/memory-management">
+    Explore memory management, data structures, and the logging framework
+  </Card>
+  <Card title="Debugging Guide" icon="bug" href="/dev/debugging">
+    Use GDB, debug sync points, and SQL trace to diagnose issues
+  </Card>
+</CardGroup>

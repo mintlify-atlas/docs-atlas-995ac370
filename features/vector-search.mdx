@@ -1,0 +1,142 @@
+---
+title: "Vector Search: Embeddings and Similarity Search in OceanBase"
+description: "OceanBase supports vector indexing and approximate nearest neighbor search for AI applications, recommendation systems, and semantic retrieval."
+---
+
+OceanBase stores and queries high-dimensional vector embeddings natively alongside your relational data. You can insert embedding vectors into a table, build a vector index, and query by similarity — all using standard SQL. This eliminates the need for a separate vector database while keeping your embeddings co-located with the structured data they describe.
+
+## Use cases
+
+<CardGroup cols={2}>
+  <Card title="Semantic search" icon="magnifying-glass">
+    Retrieve documents, products, or records by meaning rather than exact keyword match. Store embeddings from a language model and query with a query vector.
+  </Card>
+  <Card title="Recommendation systems" icon="star">
+    Find items similar to a user's history. Store item embeddings and retrieve the nearest neighbors for a given user embedding.
+  </Card>
+  <Card title="AI application retrieval" icon="microchip-ai">
+    Power retrieval-augmented generation (RAG) pipelines. Store chunked document embeddings and retrieve the most relevant context for a prompt.
+  </Card>
+  <Card title="Image and media search" icon="image">
+    Store image or audio embeddings and return the most visually or acoustically similar results for a query.
+  </Card>
+</CardGroup>
+
+## How vector indexing works in OceanBase
+
+OceanBase implements vector indexing in `src/storage/vector_index/`. The index subsystem supports approximate nearest neighbor (ANN) search, which trades a small amount of recall for significantly faster query times compared to exact brute-force search.
+
+The vector index refresh mechanism (`ob_vector_index_refresh.cpp`) maintains the index as the underlying table changes, supporting both incremental (minor) and full (major) refresh modes. This means the vector index stays consistent with live transactional writes.
+
+Key implementation files:
+
+| File | Purpose |
+|------|---------|
+| `ob_vector_index_refresh.h` | Index refresh orchestration — delta, snapshot, and full rebuild |
+| `ob_vector_refresh_idx_transaction.h` | Transactional consistency for index updates |
+| `ob_vector_index_sched_job_utils.h` | Scheduled background jobs for index maintenance |
+
+## Creating a table with a vector column
+
+```sql
+CREATE TABLE documents (
+    doc_id      BIGINT PRIMARY KEY AUTO_INCREMENT,
+    title       VARCHAR(512),
+    content     TEXT,
+    embedding   VECTOR(1536)   -- 1536-dimensional embedding (e.g. OpenAI text-embedding-3-small)
+);
+```
+
+## Building a vector index
+
+```sql
+CREATE VECTOR INDEX idx_doc_embedding
+    ON documents (embedding)
+    WITH (distance = 'l2', type = 'hnsw', lib = 'vsag');
+```
+
+<Note>
+The `distance` parameter controls how similarity is measured. Common options are `l2` (Euclidean distance) and `cosine` (cosine similarity). Choose based on how your embedding model was trained.
+</Note>
+
+## Inserting vectors
+
+You can insert embedding values as JSON arrays using the `TO_VECTOR` function or a string literal that OceanBase parses automatically:
+
+```sql
+-- Insert a document with its embedding
+INSERT INTO documents (title, content, embedding)
+VALUES (
+    'Introduction to OceanBase',
+    'OceanBase is a distributed relational database...',
+    '[0.023, -0.117, 0.045, ...]'   -- replace with real 1536-dimensional vector
+);
+```
+
+## Querying by similarity
+
+Use the `ORDER BY ... APPROXIMATE` syntax with a distance function to retrieve the nearest neighbors for a query vector:
+
+```sql
+-- Find the 10 documents most similar to a query embedding
+SELECT
+    doc_id,
+    title,
+    l2_distance(embedding, '[0.031, -0.102, 0.067, ...]') AS distance
+FROM documents
+ORDER BY embedding <-> '[0.031, -0.102, 0.067, ...]'
+LIMIT 10;
+```
+
+<Tabs>
+  <Tab title="L2 distance (Euclidean)">
+    ```sql
+    SELECT doc_id, title
+    FROM documents
+    ORDER BY embedding <-> '[0.031, -0.102, 0.067, ...]'
+    LIMIT 5;
+    ```
+  </Tab>
+  <Tab title="Cosine similarity">
+    ```sql
+    SELECT doc_id, title
+    FROM documents
+    ORDER BY embedding <=> '[0.031, -0.102, 0.067, ...]'
+    LIMIT 5;
+    ```
+  </Tab>
+</Tabs>
+
+## Combining vector search with filters
+
+Because OceanBase is a full relational database, you can combine vector similarity search with standard SQL predicates in a single query:
+
+```sql
+-- Semantic search scoped to a specific category
+SELECT
+    doc_id,
+    title,
+    category
+FROM documents
+WHERE category = 'technical'
+ORDER BY embedding <-> '[0.031, -0.102, 0.067, ...]'
+LIMIT 10;
+```
+
+<Tip>
+Filtering before the vector search reduces the candidate set and can improve query performance. OceanBase's query optimizer considers both the vector index and conventional indexes when planning filtered ANN queries.
+</Tip>
+
+## Hybrid search: combining vector and full-text search
+
+OceanBase supports hybrid search queries that merge vector similarity and full-text relevance in a single result set. The hybrid search query planner is implemented in `src/sql/hybrid_search/`, with fusion ranking available through the `ObFusionNode` operator. This lets you build search experiences that blend keyword precision with semantic recall.
+
+```sql
+-- Hybrid search combining full-text and vector similarity
+-- (exact DSL syntax depends on your OceanBase version; see release notes)
+SELECT doc_id, title
+FROM documents
+WHERE MATCH(content) AGAINST ('distributed database')
+ORDER BY embedding <-> '[0.031, -0.102, 0.067, ...]'
+LIMIT 10;
+```

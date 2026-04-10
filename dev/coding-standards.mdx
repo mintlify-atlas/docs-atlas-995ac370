@@ -1,0 +1,279 @@
+---
+title: "OceanBase C++ Coding Standards and Conventions"
+description: "OceanBase C++ code follows strict conventions: error return codes, no exceptions, custom containers instead of STL, and OceanBase-specific macros."
+---
+
+OceanBase is a large C++ codebase that has been developed for over ten years and contains millions of lines of code. It enforces a consistent set of coding conventions to keep the code readable, safe, and maintainable across a distributed team. This page summarizes the most important rules. For the full specification, see the [OceanBase C++ Coding Standard](https://github.com/oceanbase/oceanbase/blob/master/docs/docs/en/coding_standard.md) source document.
+
+## Naming conventions
+
+- **Files**: All source file names start with `ob_`. For example, `ob_schema.h` and `ob_schema.cpp`.
+- **Classes**: All class names start with `Ob` and use PascalCase. For example, `ObSchemaManager`, `ObSEArray`.
+- **Functions and variables**: Use lowercase with underscores. For example, `get_session`, `is_inited_`.
+- **Member variables**: Add a trailing `_` suffix. For example, `is_inited_`, `sort_columns_`.
+- **Namespaces**: Correspond to the directory structure. For example, code in `src/common/` uses `oceanbase::common`.
+
+## Return value conventions
+
+Most functions in OceanBase must return an `int` error code. Use `OB_SUCCESS` (defined in `ob_errno.h`) to signal success and any other error code to signal failure. The `ret` variable is the standard name for this return value.
+
+```cpp
+// Correct: return int error code, initialize ret = OB_SUCCESS
+int ObDDLServerClient::abort_redef_table(const obrpc::ObAbortRedefTableArg &arg,
+                                          sql::ObSQLSessionInfo *session)
+{
+  int ret = OB_SUCCESS;
+
+  obrpc::ObCommonRpcProxy *common_rpc_proxy = GCTX.rs_rpc_proxy_;
+  if (OB_UNLIKELY(!arg.is_valid())) {
+    ret = OB_INVALID_ARGUMENT;
+    LOG_WARN("invalid arg", K(ret), K(arg));
+  } else if (OB_ISNULL(common_rpc_proxy)) {
+    ret = OB_ERR_UNEXPECTED;
+    LOG_WARN("common rpc proxy is null", K(ret));
+  } else {
+    // business logic
+  }
+  return ret;
+}
+```
+
+**Exceptions** — functions that do not need to return `int`:
+
+- Simple attribute accessors such as `get_capacity()` that return the value directly.
+- Simple boolean predicate functions.
+- Standard lifecycle methods like `void reset()` and `void reuse()`.
+
+The variable `ret` must only ever hold an error code. If you need a boolean return, use a different name such as `bool_ret`.
+
+## Single entry and single exit
+
+All functions must return at the end of the function body. Using `return`, `goto`, or `exit` mid-function is prohibited. This rule makes it impossible to skip resource cleanup code by accident.
+
+Use `if/else if` chains with the `OB_FAIL`, `OB_SUCC`, and `OB_ISNULL` macros to chain operations without early returns. The `FALSE_IT` macro executes a side-effect statement inside an `else if` branch to reduce nesting:
+
+```cpp
+int ObMPStmtReset::process()
+{
+  int ret = OB_SUCCESS;
+
+  if (OB_ISNULL(req_)) {
+    ret = OB_INVALID_ARGUMENT;
+    LOG_WARN("invalid packet", K(ret), KP(req_));
+  } else if (OB_INVALID_STMT_ID == stmt_id_) {
+    ret = OB_INVALID_ARGUMENT;
+    LOG_WARN("stmt_id is invalid", K(ret));
+  } else if (OB_FAIL(get_session(session))) {
+    LOG_WARN("get session failed");
+  } else if (OB_ISNULL(session)) {
+    ret = OB_ERR_UNEXPECTED;
+    LOG_WARN("session is NULL or invalid", K(ret), K(session));
+  } else if (FALSE_IT(session->set_txn_free_route(pkt.txn_free_route()))) {
+  } else if (OB_FAIL(process_extra_info(*session, pkt, need_response_error))) {
+    LOG_WARN("fail get process extra info", K(ret));
+  } else {
+    // main logic
+  }
+  return ret;
+}
+```
+
+Loop conditions must also check `OB_SUCCESS == ret` to prevent error codes from being silently overwritten on subsequent iterations:
+
+```cpp
+for (int i = 0; OB_SUCCESS == ret && i < count; ++i) {
+  // loop body
+}
+
+while (OB_SUCCESS == ret && other_cond) {
+  // loop body
+}
+```
+
+## Memory management
+
+OceanBase prohibits direct use of the C++ `new`/`delete` operators and the C `malloc`/`free` functions for tenant-level allocations. Use `ob_malloc` and `ob_free` instead. Always set the pointer to `NULL` immediately after freeing it.
+
+```cpp
+// Correct: use ob_malloc/ob_free
+void *ptr = ob_malloc(100, ObModIds::OB_COMMON_ARRAY);
+
+if (NULL != ptr) {
+  // use the memory
+  ob_free(ptr, ObModIds::OB_COMMON_ARRAY);
+  ptr = NULL;  // set to null after free
+}
+```
+
+Resource management follows the "who allocates, who frees" principle. Always release resources in a single location at the end of a scope, not inside individual error branches:
+
+```cpp
+// Wrong: releasing in multiple branches
+void *ptr = ob_malloc(100, ObModIds::OB_COMMON_ARRAY);
+if (NULL != ptr) {
+  if (OB_SUCCESS != (ret = do_something1(ptr))) {
+    ob_free(ptr, ObModIds::OB_COMMON_ARRAY); // scattered release
+    ptr = NULL;
+  } else if (OB_SUCCESS != (ret = do_something2(ptr))) {
+    ob_free(ptr, ObModIds::OB_COMMON_ARRAY); // scattered release
+    ptr = NULL;
+  }
+}
+
+// Correct: release once at the end
+void *ptr = ob_malloc(100, ObModIds::OB_COMMON_ARRAY);
+if (NULL != ptr) {
+  if (OB_SUCCESS != (ret = do_something1(ptr))) {
+    // log error
+  } else if (OB_SUCCESS != (ret = do_something2(ptr))) {
+    // log error
+  }
+  ob_free(ptr, ObModIds::OB_COMMON_ARRAY);
+  ptr = NULL;
+}
+```
+
+## No STL containers
+
+OceanBase prohibits the use of STL containers (`std::vector`, `std::map`, `std::unordered_map`, etc.) as well as Boost containers. This restriction exists because OceanBase supports multi-tenant resource isolation that requires precise per-tenant memory accounting, which the STL allocator model does not provide.
+
+Use the OceanBase-provided container classes instead:
+
+| STL type | OceanBase equivalent |
+|---|---|
+| `std::vector` | `ObSEArray`, `ObArray` |
+| `std::unordered_map` | `ObHashMap` |
+| `std::string` | `ObString` |
+
+## Avoid modern C++ features
+
+OceanBase discourages several modern C++ features that can hide performance costs or introduce subtle bugs at scale:
+
+- **`auto`**: Can cause unintended type deductions and performance problems.
+- **Smart pointers**: Do not solve the per-tenant memory isolation problem and can hurt performance.
+- **Move semantics**: Easy to misuse in ways that produce deeply hidden bugs.
+- **Range-based `for` loops** and **lambda expressions**: Generally avoided.
+
+Encouraged modern features include `override`, `final`, and `constexpr`.
+
+## Class conventions
+
+### Constructors and init()
+
+Constructors must only perform trivial initialization: setting pointers to `NULL` and integers to `0` or `-1`. Complex initialization belongs in a separate `int init(...)` method that returns an error code. Every class must define both a constructor and a destructor, even if they are empty.
+
+```cpp
+class ObFoo
+{
+public:
+  int  init(/* init params */);
+  bool is_inited();
+  void destroy();
+
+  void reset();
+  void reuse();
+
+  bool is_valid();
+  int64_t to_string(char *buf, const int64_t buf_len) const;
+
+private:
+  DISALLOW_COPY_AND_ASSIGN(ObFoo);
+};
+```
+
+### Copy constructors
+
+Copy constructors should not be used. All classes that do not need copy semantics must declare them as prohibited using the `DISALLOW_COPY_AND_ASSIGN` macro:
+
+```cpp
+class LogReconfirm
+{
+  // ...
+private:
+  DISALLOW_COPY_AND_ASSIGN(LogReconfirm);
+};
+```
+
+### reset vs. reuse
+
+- `reset`: Restores the object to its post-constructor state. Releases all resources.
+- `reuse`: Lightweight reset that retains expensive resources (such as allocated memory) for reuse.
+- `clear`: Prohibited — it mirrors STL semantics that are confusing in this codebase.
+
+## Header file rules
+
+- All header files must use `#define` guards. The format is `OCEANBASE_MODULE_OB_CLASSNAME_`:
+
+  ```cpp
+  #ifndef OCEANBASE_COMMON_OB_SCHEMA_
+  #define OCEANBASE_COMMON_OB_SCHEMA_
+  // ...
+  #endif // OCEANBASE_COMMON_OB_SCHEMA_
+  ```
+
+- Header files must not contain implementation code, except for inline functions and templates.
+- Use forward declarations instead of `#include` wherever possible to reduce compilation dependencies.
+- Never define global `const` variables or `static` variables in header files — they produce one copy per translation unit.
+- Anonymous namespaces are prohibited because they interfere with GDB debugging.
+
+## Commonly used macros
+
+OceanBase provides a set of macros that standardize error handling and logging. These macros assume `ret` is defined and of type `int`.
+
+<CodeGroup>
+
+```cpp OB_SUCC
+// Equivalent to: OB_SUCCESS == (ret = func())
+if (OB_SUCC(func())) {
+  // success path
+}
+```
+
+```cpp OB_FAIL
+// Equivalent to: OB_SUCCESS != (ret = func())
+if (OB_FAIL(func())) {
+  LOG_WARN("func failed", K(ret));
+}
+```
+
+```cpp OB_ISNULL / OB_NOT_NULL
+// Check for null pointer
+if (OB_ISNULL(ptr)) {
+  ret = OB_ERR_UNEXPECTED;
+  LOG_WARN("ptr is null", K(ret));
+}
+
+// Check for non-null pointer
+if (OB_NOT_NULL(ptr)) {
+  // safe to use ptr
+}
+```
+
+```cpp OZ
+// Shorthand: OB_FAIL + LOG_WARN in one line
+// Requires USING_LOG_PREFIX defined at top of .cpp
+OZ(func());
+
+// Equivalent to:
+if (OB_FAIL(func())) {
+  LOG_WARN("fail to exec func, ", K(ret));
+}
+```
+
+```cpp K / KP
+// K: log variable name and value
+LOG_WARN("operation failed", K(ret), K(arg));
+// output: "ret=-4000 arg=..."
+
+// KP: log variable name and pointer address
+LOG_WARN("pointer check", K(ret), KP(ptr));
+```
+
+```cpp REACH_TIME_INTERVAL
+// Rate-limit log output: execute block at most once per interval (in microseconds)
+if (REACH_TIME_INTERVAL(1000 * 1000)) { // 1 second
+  LOG_WARN("this log appears at most once per second");
+}
+```
+
+</CodeGroup>

@@ -1,0 +1,190 @@
+---
+title: "Backup and Restore OceanBase Tenant Data"
+description: "OceanBase supports physical backup and restore operations. Manage backup schedules, storage destinations, and tenant-level recovery with SQL commands."
+---
+
+OceanBase provides a physical backup and restore subsystem for protecting tenant data against loss from hardware failure, accidental deletion, or data corruption. Backup operates at the tenant level, meaning each tenant's data can be backed up and recovered independently. This page explains how the backup system works, how it relates to OceanBase's built-in high availability, and how to manage backup and recovery operations.
+
+<Note>
+OceanBase's Paxos-based replication guarantees RPO = 0 (zero data loss) and RTO < 8 seconds for node or zone failures. This is **high availability**, not backup. HA replication does not protect against logical data corruption or accidental data deletion — those events are replicated to all replicas immediately. Backup and restore is the mechanism for recovering from those scenarios.
+</Note>
+
+## How backup works
+
+OceanBase's backup subsystem is implemented as a dedicated storage layer under `src/storage/backup/`. It performs physical backup — copying the underlying SSTable data and redo log files — rather than logical (SQL-level) dumps.
+
+The key components in the backup subsystem include:
+
+- **Data backup** (`ob_backup_task`, `ob_backup_handler`): orchestrates the backup of tablet data from storage
+- **Complement log backup** (`ob_backup_complement_log`): archives redo log segments to enable point-in-time recovery
+- **Index and metadata** (`ob_backup_index_store`, `ob_backup_extern_info_mgr`): tracks what has been backed up and where
+- **Validation** (`ob_backup_validate_tasks`): verifies backup integrity after completion
+- **Restore** (`ob_backup_restore_util`, `ob_backup_fuse_tablet_task`): applies backed-up data and logs during recovery
+
+A full backup captures a consistent snapshot of all tablet data for a tenant. Incremental backups capture only the data that changed since the last backup. Archived redo logs fill the gaps between backup snapshots to support point-in-time recovery.
+
+## Meta tenant and backup metadata
+
+When you create a user tenant, OceanBase automatically creates a corresponding **Meta tenant**. The Meta tenant stores the private operational data for the user tenant, including:
+
+- Configuration items
+- Log stream status and replica placement
+- Backup and recovery related information
+- Merge information
+
+The Meta tenant's lifecycle is tied to the user tenant — it is created and destroyed together with it. You do not interact with the Meta tenant directly; it is managed internally by OceanBase. When you run backup or restore SQL commands, OceanBase reads and writes backup scheduling metadata through the Meta tenant.
+
+## Backup storage destinations
+
+OceanBase supports backing up to multiple storage backends. Configure the backup destination at the tenant level before starting a backup:
+
+```sql
+ALTER SYSTEM SET data_backup_dest = 'oss://bucket-name/backup-path?host=oss-cn-hangzhou.aliyuncs.com&access_id=...&access_key=...';
+```
+
+For NFS or local paths:
+
+```sql
+ALTER SYSTEM SET data_backup_dest = 'file:///mnt/backup/oceanbase';
+```
+
+<Warning>
+The backup destination path must be accessible from all OBServer nodes in the cluster. For multi-node clusters, use network-attached storage (NFS, OSS, S3-compatible object storage) rather than local disk.
+</Warning>
+
+## Log archive
+
+Log archiving continuously ships redo log segments to the backup storage destination, enabling point-in-time recovery to any moment within the archival window. Enable log archiving before taking a data backup:
+
+<Steps>
+  <Step title="Configure the log archive destination">
+    ```sql
+    ALTER SYSTEM SET log_archive_dest = 'LOCATION=file:///mnt/backup/archive BINDING=Optional PIECE_SWITCH_INTERVAL=1d';
+    ```
+
+    `BINDING=Optional` means log archiving continues even if the destination is temporarily unavailable. Use `BINDING=Mandatory` to pause user transactions if the archive destination is unreachable.
+  </Step>
+
+  <Step title="Enable log archiving">
+    ```sql
+    ALTER SYSTEM ARCHIVELOG;
+    ```
+  </Step>
+
+  <Step title="Verify archiving is active">
+    ```sql
+    SELECT dest_id, status, checkpoint_scn_display, synchronized
+    FROM oceanbase.CDB_OB_ARCHIVELOG
+    WHERE tenant_id = <your_tenant_id>;
+    ```
+
+    Wait until `status` shows `DOING` before proceeding with a data backup.
+  </Step>
+</Steps>
+
+## Running a data backup
+
+<Steps>
+  <Step title="Configure the data backup destination">
+    ```sql
+    ALTER SYSTEM SET data_backup_dest = 'file:///mnt/backup/data';
+    ```
+  </Step>
+
+  <Step title="Start a full backup">
+    ```sql
+    ALTER SYSTEM BACKUP DATABASE;
+    ```
+
+    For a specific tenant (run from the `sys` tenant):
+
+    ```sql
+    ALTER SYSTEM BACKUP TENANT = my_tenant;
+    ```
+  </Step>
+
+  <Step title="Monitor backup progress">
+    ```sql
+    SELECT tenant_id, backup_set_id, status, start_time, end_time, output_bytes
+    FROM oceanbase.CDB_OB_BACKUP_PROGRESS;
+    ```
+
+    A completed backup shows `status = 'COMPLETED'` in the `CDB_OB_BACKUP_SET_FILES` view.
+  </Step>
+</Steps>
+
+## Point-in-time recovery
+
+OceanBase supports restoring a tenant to a specific point in time, as long as the corresponding backup snapshot and archived log segments covering that timestamp are available.
+
+<Steps>
+  <Step title="Identify the restore target">
+    Determine the timestamp or SCN (System Change Number) you want to recover to. You can restore to any point within the archival window as long as a full backup exists prior to that time.
+  </Step>
+
+  <Step title="Prepare a new tenant for restore">
+    Restore creates a new tenant from the backup. The existing tenant is not affected.
+
+    ```sql
+    ALTER SYSTEM RESTORE new_tenant
+      FROM 'file:///mnt/backup/data,file:///mnt/backup/archive'
+      UNTIL TIME = '2024-06-15 14:00:00'
+      WITH 'pool_list=restore_pool';
+    ```
+
+    Replace `UNTIL TIME` with `UNTIL SCN` if you have an SCN value rather than a wall clock timestamp.
+  </Step>
+
+  <Step title="Monitor restore progress">
+    ```sql
+    SELECT tenant_id, job_id, restore_tenant_name, status, restore_scn_display
+    FROM oceanbase.CDB_OB_RESTORE_PROGRESS;
+    ```
+  </Step>
+
+  <Step title="Activate the restored tenant">
+    After restore completes, activate the tenant to allow connections:
+
+    ```sql
+    ALTER SYSTEM ACTIVATE STANDBY TENANT = new_tenant;
+    ```
+  </Step>
+</Steps>
+
+## HA versus backup — key differences
+
+<Note>
+It is important to distinguish OceanBase's two data protection mechanisms. They serve different failure scenarios and should both be in place for a complete data protection strategy.
+</Note>
+
+| Property | HA (Paxos replication) | Backup and restore |
+|---|---|---|
+| RPO | 0 (zero data loss) | Depends on backup frequency and log archive lag |
+| RTO | < 8 seconds | Minutes to hours depending on data volume |
+| Protects against | Node failure, zone failure, hardware crash | Logical corruption, accidental deletion, ransomware |
+| How it works | Synchronous Multi-Paxos replication across zones | Periodic physical backup + continuous log archive |
+| Replicated errors | Yes — a deleted row is deleted on all replicas | No — restore to a point before the deletion |
+
+A three-zone cluster with Paxos replication handles hardware and network failures automatically. Backup protects against cases where the data itself is wrong across all replicas.
+
+## Backup retention and cleanup
+
+OceanBase does not automatically delete old backups. Set a retention policy to manage storage consumption:
+
+```sql
+ALTER SYSTEM SET backup_data_file_size = '4G';  -- max size per backup data file
+
+-- Delete a specific backup set
+ALTER SYSTEM DELETE BACKUPSET <backup_set_id>;
+
+-- Delete backup sets older than a given SCN
+ALTER SYSTEM DELETE OBSOLETE BACKUP;
+```
+
+Query existing backup sets before deleting:
+
+```sql
+SELECT backup_set_id, backup_type, status, start_time, end_time
+FROM oceanbase.CDB_OB_BACKUP_SET_FILES
+ORDER BY start_time DESC;
+```

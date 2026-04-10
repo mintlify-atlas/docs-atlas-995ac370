@@ -1,0 +1,118 @@
+---
+title: "High Availability: Paxos Replication and Fast Recovery"
+description: "OceanBase achieves zero data loss (RPO=0) and sub-8-second recovery (RTO<8s) using Multi-Paxos replication across availability zones."
+---
+
+OceanBase is designed for continuous availability under hardware failures, network partitions, and entire zone outages. The system guarantees **RPO = 0** (zero data loss) and **RTO < 8 seconds** (recovery time under eight seconds) using the Multi-Paxos consensus protocol to replicate every committed write to a majority of replicas before acknowledging it to the client. Because no acknowledged write can be lost even if a minority of nodes fail, the database can resume serving traffic from surviving replicas without any manual intervention.
+
+## Multi-Paxos replication
+
+OceanBase's replication layer is built on **Multi-Paxos**, a variant of the Paxos consensus protocol optimized for replicating a continuous log of entries rather than reaching consensus on individual values. The implementation lives in `src/logservice/palf/` (Paxos-based Append Log Framework).
+
+The PALF subsystem implements the full Paxos lifecycle:
+
+| Component | File | Responsibility |
+|---|---|---|
+| Log state manager | `palf/log_state_mgr.h` | Tracks current role (leader / follower / candidate) |
+| Log sliding window | `palf/log_sliding_window.h` | In-flight log entry buffering and acknowledgement |
+| Log config manager | `palf/log_config_mgr.h` | Manages the member set of a Paxos group |
+| Log reconfirm | `palf/log_reconfirm.h` | Leader takeover protocol to confirm log completeness |
+| Election | `palf/election/` | Leader election sub-protocol |
+| Log engine | `palf/log_engine.h` | Disk I/O for log blocks |
+| Log net service | `palf/log_net_service.h` | Network RPC for log replication |
+
+A write is considered committed — and safe to acknowledge to the client — only after a majority of Paxos group members have written the log entry to their local log storage. With three replicas across three zones, this means any two nodes must confirm the write, so the loss of one entire zone cannot cause data loss.
+
+<Note>
+RPO = 0 requires that replicas span at least three zones and that writes are committed to a majority before acknowledgement. Deployments with replicas in a single zone or that use asynchronous replication do not provide this guarantee.
+</Note>
+
+## Log Stream and Tablet replication
+
+Each **Log Stream** is one Paxos replication group. A Log Stream covers multiple Tablets on the node where it runs. When a Tablet is modified, the transaction's REDO log entry is appended to the Log Stream's Paxos log and replicated to follower nodes before the write is acknowledged.
+
+```
+Zone A (leader)          Zone B (follower)        Zone C (follower)
+─────────────────        ─────────────────        ─────────────────
+Log Stream LS-1          Log Stream LS-1          Log Stream LS-1
+  Tablet T1                Tablet T1 (copy)         Tablet T1 (copy)
+  Tablet T2                Tablet T2 (copy)         Tablet T2 (copy)
+
+  Write → append log  ──► replicate to B   ──► replicate to C
+                      ◄── ack              ◄── ack
+  Majority (2/3) reached → commit
+```
+
+The `src/logservice/` directory contains the full log service stack:
+
+| Subsystem | Directory | Purpose |
+|---|---|---|
+| Log handler | `ob_log_handler.h` | Per-log-stream Paxos handle used by storage |
+| Log service | `ob_log_service.h` | Cluster-level coordinator for all log streams |
+| Apply service | `applyservice/` | Applies committed log entries to storage state |
+| Replay service | `replayservice/` | Replays logs during crash recovery and follower catch-up |
+| Role change service | `rcservice/` | Handles leader/follower role transitions |
+| Archive service | `archiveservice/` | Streams committed log entries to object storage |
+| Restore service | `restoreservice/` | Recovers from archived logs for PITR and standby |
+| CDC service | `cdcservice/` | Change data capture for downstream consumers |
+
+## Leader and follower roles
+
+Within each Log Stream, one replica is elected **leader** and all others are **followers**.
+
+<CardGroup cols={2}>
+  <Card title="Leader" icon="crown">
+    The sole replica that accepts writes. Drives the Paxos protocol: proposes log entries, collects majority acknowledgements, and advances the commit point. Also serves strongly consistent reads by default.
+  </Card>
+  <Card title="Follower" icon="users">
+    Receives and applies replicated log entries from the leader. Participates in Paxos voting. Can serve weakly consistent reads. Becomes a candidate for leader election if the leader fails.
+  </Card>
+</CardGroup>
+
+## Leader election and failover
+
+When the leader of a Log Stream becomes unavailable — due to a node crash, network partition, or zone outage — the remaining followers detect the absence of heartbeats and trigger a new leader election. The election sub-protocol (`src/logservice/palf/election/`) selects a new leader from the surviving majority.
+
+Because Paxos guarantees that no committed log entry is missing from the new leader (the log reconfirm step in `palf/log_reconfirm.h` ensures this), the new leader can resume serving writes immediately after election completes. The entire process — detection, election, and log reconfirmation — completes in under eight seconds, satisfying the RTO < 8s guarantee.
+
+<Info>
+The `src/logservice/leader_coordinator/` subsystem implements coordinated leader placement across Log Streams. It tries to concentrate leaders for a tenant's Log Streams on a small set of nodes to reduce cross-node routing, and rebalances leadership after topology changes.
+</Info>
+
+## Zone-based disaster recovery
+
+OceanBase places replicas of each Log Stream in different zones. With a three-zone deployment:
+
+| Failure scenario | Impact |
+|---|---|
+| Single node failure | One follower lost. Majority (2/3) intact. No service interruption. |
+| Entire zone failure | One replica lost. Majority (2/3) from remaining two zones intact. Leader re-elected in < 8s. |
+| Two zones fail | Majority lost. Cluster becomes read-only until a majority is restored. |
+
+This means a single zone outage — including the zone hosting the leader — causes at most a brief leader election pause, not data loss or extended downtime.
+
+## obproxy routing and automatic failover
+
+Client applications connect through **obproxy**, which caches the current leader location for each partition. On a leader failover, obproxy detects routing errors from the old leader's node, queries the updated location metadata, and transparently retries the request against the new leader.
+
+```
+Client → obproxy → [cached: leader is on Zone A node]
+                 → connection fails (Zone A down)
+                 → query location service → leader now on Zone B
+                 → retry request on Zone B → success
+```
+
+Because obproxy handles the retry transparently, well-behaved client applications experience a brief pause (within the RTO window) rather than a hard error during a zone-level failover.
+
+<Note>
+obproxy also supports routing read requests to follower replicas for workloads that can tolerate slightly stale reads. This distributes read traffic across zones and reduces load on the leader.
+</Note>
+
+## Log archiving and point-in-time recovery
+
+Beyond the synchronous Paxos replication that provides RPO = 0 within the cluster, OceanBase also supports **log archiving** to external object storage (implemented in `src/logservice/archiveservice/`). Archived logs enable:
+
+- **Cross-cluster standby** — a standby cluster in a remote region can replay archived logs to stay nearly current.
+- **Point-in-time recovery (PITR)** — a cluster can be restored to any committed state within the archive retention window using `src/logservice/restoreservice/`.
+
+These capabilities extend OceanBase's durability guarantees beyond the local cluster to cover region-level disasters and accidental data modifications.

@@ -1,0 +1,187 @@
+---
+title: "Testing OceanBase: Unit Tests and MySQL Compatibility Tests"
+description: "OceanBase uses Google Test for unit tests and a custom mysqltest framework for SQL compatibility tests. Run tests after every code change."
+---
+
+OceanBase has two complementary test systems. Unit tests use the [Google Test](https://github.com/google/googletest) framework and live in the `unittest/` directory tree. MySQL compatibility tests use a custom `mysqltest` framework and live under `tools/deploy/mysql_test/`. Both test types run in CI before a pull request is merged.
+
+<Tabs>
+  <Tab title="Unit tests">
+    ## Unit test directories
+
+    OceanBase unit tests are split across two directories:
+
+    - `unittest/` — Main unit tests for code in the `src/` directory. Directory structure mirrors `src/`.
+    - `deps/oblib/unittest/` — Unit tests for the `oblib` dependency library.
+
+    Unit tests are not built by default when you build OceanBase. You must enter the `unittest/` subdirectory of your build output and build explicitly.
+
+    ## Building and running all unit tests
+
+    First, build OceanBase in debug mode with the `--init` and `--make` flags if you have not already:
+
+    ```bash
+    bash build.sh --init --make  # init and build a debug mode project
+    ```
+
+    Then build the unit tests:
+
+    ```bash
+    cd build_debug/unittest       # or: cd build_debug/deps/oblib/unittest
+    make -j4                      # build all unit test binaries
+    ```
+
+    Run all test cases with the bundled runner script:
+
+    ```bash
+    ./run_tests.sh
+    ```
+
+    ## Building and running a single unit test
+
+    To iterate on a specific test, build and run just that binary. Run `make` from the `build_debug/` root (not from inside the `unittest/` subdirectory):
+
+    ```bash
+    cd build_debug
+    make -j4 test_chunk_row_store          # build the specific test binary
+
+    find . -name "test_chunk_row_store"    # locate the binary
+    # example output: ./unittest/sql/engine/basic/test_chunk_row_store
+
+    ./unittest/sql/engine/basic/test_chunk_row_store   # run it
+    ```
+
+    Use the target name (without path or extension) as the `make` argument. The binary is placed under the same relative path as the source file.
+
+    ## Writing a unit test
+
+    Create a file named `test_xxx.cpp` and add it to the `CMakeLists.txt` in the relevant `unittest/` subdirectory. Every test file must include the Google Test header and provide a `main` function:
+
+    ```cpp
+    #include <gtest/gtest.h>
+
+    int main(int argc, char **argv)
+    {
+      testing::InitGoogleTest(&argc, argv);
+      return RUN_ALL_TESTS();
+    }
+    ```
+
+    Use the `TEST` macro to define individual test cases. Use `ASSERT_*` macros to terminate the test on failure, and `EXPECT_*` macros to continue collecting failures:
+
+    ```cpp
+    // TEST(SuiteName, TestName)
+    TEST(RARowStore, alloc_project_fail)
+    {
+      ObEmptyAlloc alloc;
+      ObRARowStore rs(&alloc, true);
+
+      // ASSERT_EQ terminates the test if the condition fails.
+      ASSERT_EQ(OB_SUCCESS, rs.init(100 << 20));
+
+      const int64_t OBJ_CNT = 3;
+      ObObj objs[OBJ_CNT];
+      ObNewRow r;
+      r.cells_ = objs;
+      r.count_ = OBJ_CNT;
+
+      int64_t val = 0;
+      for (int64_t i = 0; i < OBJ_CNT; i++) {
+        objs[i].set_int(val);
+        val++;
+      }
+
+      int32_t projector[] = {0, 2};
+      r.projector_ = projector;
+      r.projector_size_ = ARRAYSIZEOF(projector);
+
+      ASSERT_EQ(OB_ALLOCATE_MEMORY_FAILED, rs.add_row(r));
+    }
+    ```
+
+    See the [Google Test documentation](https://google.github.io/googletest/) for the full list of `TEST`, `ASSERT`, and `EXPECT` macros.
+
+    ## Unit tests in CI
+
+    When you open a pull request, the **Farm** CI check builds and runs unit tests automatically. Follow the **Details** link on the Farm check in GitHub to see which tests ran and whether any failed.
+
+    <Note>
+      If the Farm check fails and you believe the failure is unrelated to your changes, ask your reviewer to re-run the Farm job.
+    </Note>
+  </Tab>
+
+  <Tab title="mysqltest">
+    ## What is mysqltest?
+
+    `mysqltest` is a SQL-level compatibility test framework used in OceanBase. Each test consists of a `.test` file (SQL statements and commands) and a `.result` file (expected output). The runner executes the test file against a live OceanBase instance and compares the actual output to the expected result.
+
+    All mysqltest cases are stored under `tools/deploy/mysql_test/`. Test files are organized into suites:
+
+    - A **case** is the smallest unit: one `.test` file paired with one `.result` file.
+    - A **suite** is a collection of related cases in a directory under `mysql_test/test_suite/`.
+
+    ## Prerequisites
+
+    mysqltest runs against a deployed OceanBase instance. Build OceanBase from source first — see [Build OceanBase from Source](/dev/build-and-run). The `obd.sh` script handles deployment and test execution.
+
+    ## Running mysqltest
+
+    All mysqltest commands are run from the `tools/deploy/` directory using `obd.sh`.
+
+    <CodeGroup>
+
+    ```bash Run all suites
+    cd oceanbase/tools/deploy
+    ./obd.sh mysqltest -n test --all
+    ```
+
+    ```bash Run a specific suite
+    cd oceanbase/tools/deploy
+    ./obd.sh mysqltest -n test --suite acs
+    ```
+
+    ```bash Run a specific test case
+    cd oceanbase/tools/deploy
+    ./obd.sh mysqltest -n test \
+      --test-dir ./mysql_test/test_suite/alter/t \
+      --result-dir ./mysql_test/test_suite/alter/r \
+      --test-set alter_log_archive_option
+    ```
+
+    </CodeGroup>
+
+    The `-n` flag specifies the cluster name used during deployment.
+
+    ## Mysqltest modes
+
+    Select the mode based on which server node you want to connect to:
+
+    | Mode | Description | Example command |
+    |---|---|---|
+    | c mode | Connect to the server hosting the Primary Zone | `./obd.sh mysqltest -n <name> --suite acs --test-server=server1` |
+    | Slave mode | Connect to a replica server | `./obd.sh mysqltest -n <name> --suite acs --test-server=server2` |
+    | Proxy mode | Connect through OceanBase Distributed Proxy (ODP) | `./obd.sh mysqltest -n <name> --all` |
+
+    ## Common parameters
+
+    | Parameter | Required | Default | Description |
+    |---|---|---|---|
+    | `-n` | Yes | — | Cluster name |
+    | `--suite` | No | — | Comma-separated list of suites to run |
+    | `--test-set` | No | — | Comma-separated list of individual test cases |
+    | `--all` | No | `false` | Run all suites under `--suite-dir` |
+    | `--test-server` | No | First node | Node name from the deployment YAML to connect to |
+    | `--test-dir` | No | `./mysql_test/t` | Directory containing `.test` files |
+    | `--result-dir` | No | `./mysql_test/r` | Directory containing `.result` files |
+    | `--exclude` | No | — | Comma-separated list of cases to skip |
+    | `--need-init` | No | `false` | Execute initialization SQL before running tests |
+    | `--auto-retry` | No | `false` | Redeploy the cluster and retry on failure |
+    | `--psmall` | No | `false` | Run cases in psmall mode (reduced dataset) |
+    | `--case-timeout` | No | `3600` | Timeout in seconds for a single test case |
+    | `--record` | No | `false` | Record actual output as the new expected result |
+
+    ## mysqltest in CI
+
+    The **Farm** CI check runs both unit tests and a set of mysqltest cases before a pull request can be merged. If the Farm check fails, follow the **Details** link on the check to see which suite or case failed and review the log output.
+  </Tab>
+</Tabs>

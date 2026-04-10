@@ -1,0 +1,126 @@
+---
+title: "Contributing Code and Tests to OceanBase"
+description: "Contribute code, tests, and documentation to OceanBase. Fork the repo, create a branch, pass CI, sign the CLA, and submit a pull request on GitHub."
+---
+
+OceanBase welcomes contributions of all kinds: code fixes, new features, test cases, and documentation improvements. You can also help community members in the [Discord Community](https://discord.gg/74cF8vbNEs) or on [Stack Overflow](https://stackoverflow.com/search?q=oceanbase). If you are contributing code, follow the workflow below to get your changes reviewed and merged.
+
+## Find an issue to work on
+
+Before writing code, find or create a GitHub issue for the work you want to do. New contributors should start with [good first issues](https://github.com/oceanbase/oceanbase/issues?q=is%3Aopen+is%3Aissue+label%3A%22good+first+issue%22) — these are scoped to be approachable without deep familiarity with the codebase.
+
+Once you have identified an issue, assign it to yourself and add the `developing` label to signal that work is in progress.
+
+For new features, open a [GitHub Discussion](https://github.com/oceanbase/oceanbase/discussions/new/choose) first. If the idea is accepted, an issue and a feature branch will be created so you can begin development.
+
+## Contribution workflow
+
+<Steps>
+  <Step title="Fork the repository">
+    Visit the [OceanBase GitHub repository](https://github.com/oceanbase/oceanbase) and click the **Fork** button in the upper-right corner. This creates a copy of the repository under your GitHub account.
+  </Step>
+
+  <Step title="Configure your local environment">
+    Set two shell variables that the subsequent commands use. Replace the placeholders with your actual values.
+
+    ```bash
+    working_dir=$HOME/{your_workspace} # Define the working directory of your choice.
+    user={github_account}              # Must match your GitHub account name.
+    ```
+  </Step>
+
+  <Step title="Clone the code and set up the remote">
+    Create the working directory, clone your fork, and add the upstream repository as a remote. Setting `upstream` to `no_push` prevents accidental pushes to the main repository.
+
+    ```bash
+    mkdir -p $working_dir
+    cd $working_dir
+    git clone git@github.com:$user/oceanbase.git
+
+    # Add the upstream remote.
+    cd $working_dir/oceanbase
+    git remote add upstream git@github.com:oceanbase/oceanbase.git
+    # Or use HTTPS: git remote add upstream https://github.com/oceanbase/oceanbase
+
+    # Prevent accidental pushes to upstream.
+    git remote set-url --push upstream no_push
+
+    # Verify the remotes are configured correctly.
+    git remote -v
+    ```
+  </Step>
+
+  <Step title="Create a branch for your issue">
+    Always work in a dedicated branch named after the issue ID. Rebase against the latest `upstream/master` before starting.
+
+    ```bash
+    new_branch_name={issue_id}  # Use the GitHub issue ID as the branch name.
+    cd $working_dir/oceanbase
+    git fetch upstream
+    git checkout master
+    git rebase upstream/master
+    git checkout -b $new_branch_name
+    ```
+  </Step>
+
+  <Step title="Make your changes and run tests">
+    Implement the fix or feature in the new branch. Follow the [OceanBase C++ Coding Standards](/dev/coding-standards) when writing code. After making changes, build and run the relevant tests as described in the [Testing guide](/dev/testing).
+
+    Ensure your code compiles without warnings and that all existing tests still pass before proceeding.
+  </Step>
+
+  <Step title="Commit and push your changes">
+    Stage your changes and write a commit message that references the issue ID. The `fixed #issue_id` prefix causes GitHub to automatically link the pull request to the issue.
+
+    ```bash
+    # Review what changed.
+    git status
+
+    # Stage all changes, or stage specific files:
+    git add <file> ...
+    # Or stage everything:
+    git add .
+
+    # Commit with a message that references the issue.
+    git commit -m "fixed #{issue_id}: {your_commit_message}"
+
+    # Sync with upstream before pushing.
+    git fetch upstream
+    git rebase upstream/master
+    git push -u origin $new_branch_name
+    ```
+  </Step>
+
+  <Step title="Create a pull request">
+    Go to your fork on GitHub. Click the **Compare & pull request** button next to your branch name. Fill in a clear title and description, then submit the pull request targeting the `develop` branch.
+
+    By default, pull requests are merged into `develop`. The OceanBase team periodically merges `develop` into `master`, so pull the `master` branch to get the latest released code.
+  </Step>
+
+  <Step title="Sign the CLA">
+    After submitting your pull request, you will be prompted to sign the [Contributor License Agreement (CLA)](https://cla-assistant.io/oceanbase/oceanbase). The workflow cannot proceed until you sign it.
+
+    <Note>
+      The CLA must be signed before your pull request can be reviewed or merged. Check the pull request comments for the CLA prompt if you do not see it immediately.
+    </Note>
+  </Step>
+
+  <Step title="Pass CI and await review">
+    Once you sign the CLA, the OceanBase team will review your pull request and leave comments if changes are needed. After approval, the CI system runs two automated checks:
+
+    - **Compile**: Builds the code on CentOS and Ubuntu.
+    - **Farm**: Runs unit tests and a set of MySQL test cases.
+
+    If the Farm check fails and you believe the failure is unrelated to your changes, ask the reviewer to re-run it. If all checks pass and the review is approved, your changes are merged automatically.
+  </Step>
+</Steps>
+
+## Code style guidelines
+
+When contributing code, follow these general principles in addition to the language-specific [C++ Coding Standards](/dev/coding-standards):
+
+- Follow the existing code style and formatting conventions in the file you are editing.
+- Write clear and descriptive commit messages.
+- Add comments for complex logic or algorithms.
+- Ensure your code compiles without warnings.
+- Update relevant documentation if your changes affect user-facing behavior.

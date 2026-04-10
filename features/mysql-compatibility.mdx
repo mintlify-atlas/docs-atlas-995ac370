@@ -1,0 +1,158 @@
+---
+title: "MySQL Compatibility: Migrate from MySQL with Minimal Changes"
+description: "OceanBase uses the MySQL wire protocol on port 2881, supports MySQL SQL syntax, and is compatible with standard MySQL clients and ORMs."
+---
+
+OceanBase implements the MySQL wire protocol on port 2881, accepts MySQL SQL syntax, and behaves like a standard MySQL instance from the perspective of your application. Most applications running on MySQL can connect to OceanBase without any changes to their SQL, connection strings, or client libraries.
+
+## What MySQL compatibility means
+
+<CardGroup cols={2}>
+  <Card title="Same wire protocol" icon="plug">
+    OceanBase speaks the MySQL client-server protocol on port 2881. Any driver or tool that works with MySQL works with OceanBase.
+  </Card>
+  <Card title="Same SQL dialect" icon="code">
+    OceanBase accepts MySQL SQL syntax including DDL, DML, stored procedures, and most MySQL-specific functions and syntax extensions.
+  </Card>
+  <Card title="Same authentication" icon="lock">
+    OceanBase supports MySQL-compatible user accounts, `GRANT`/`REVOKE` syntax, and password authentication.
+  </Card>
+  <Card title="Same client tools" icon="terminal">
+    Connect with the standard `mysql` CLI, `obclient`, MySQL Workbench, DBeaver, and any ORM or framework with a MySQL driver.
+  </Card>
+</CardGroup>
+
+## Connecting with the mysql client
+
+OceanBase listens for MySQL protocol connections on port 2881. You specify the tenant and user using the format `username@tenant_name`.
+
+```bash
+# Connect to the sys tenant as root
+mysql -h 127.0.0.1 -P 2881 -u root@sys -p
+
+# Connect to a user tenant named 'mytenant'
+mysql -h 127.0.0.1 -P 2881 -u appuser@mytenant -p
+```
+
+## Connecting with obclient
+
+`obclient` is OceanBase's own command-line client, which is also MySQL-compatible and supports OceanBase-specific administrative commands:
+
+```bash
+# Connect via Docker (from within the container)
+obclient -h 127.0.0.1 -P 2881 -u root@sys
+
+# Connect to a specific tenant
+obclient -h 127.0.0.1 -P 2881 -u appuser@mytenant -p -D mydb
+```
+
+<Tip>
+`obclient` is available inside the official OceanBase Docker image. You can invoke it with:
+
+```bash
+docker exec -it oceanbase-ce obclient -h 127.0.0.1 -P 2881 -u root
+```
+</Tip>
+
+## The sys tenant
+
+When a new OceanBase cluster is initialized, it contains one pre-created tenant named `sys`. The sys tenant is the system tenant — it stores cluster-level metadata including tenant definitions, resource pools, and configuration. The sys tenant always operates in MySQL compatibility mode.
+
+You connect to the sys tenant as `root@sys` (the default administrative account):
+
+```bash
+mysql -h 127.0.0.1 -P 2881 -u root@sys
+```
+
+<Note>
+The sys tenant is for cluster administration only. Do not run application workloads in the sys tenant. Create a dedicated user tenant for each application or business unit.
+</Note>
+
+## MySQL and Oracle compatibility modes
+
+When you create a user tenant, you choose its compatibility mode: `MYSQL` or `ORACLE`. The compatibility mode controls the SQL dialect, type system, and built-in function set available to applications connected to that tenant.
+
+```sql
+-- Create a tenant with MySQL compatibility (the default)
+CREATE TENANT mysql_tenant
+    RESOURCE_POOL_LIST = ('pool1')
+    SET ob_compatibility_mode = 'mysql';
+
+-- Create a tenant with Oracle compatibility
+CREATE TENANT oracle_tenant
+    RESOURCE_POOL_LIST = ('pool2')
+    SET ob_compatibility_mode = 'oracle';
+```
+
+After connecting to a MySQL-mode tenant, the experience is the same as using a standalone MySQL instance: you create databases, tables, users, and run SQL using standard MySQL syntax.
+
+## Compatible client tools and frameworks
+
+| Tool / framework | Notes |
+|-----------------|-------|
+| `mysql` CLI | Full support — use `-u user@tenant` format |
+| `obclient` | OceanBase's own MySQL-compatible CLI |
+| MySQL Workbench | Connect using standard MySQL connection settings |
+| DBeaver | Supports OceanBase via the MySQL driver |
+| JDBC (MySQL Connector/J) | Use the standard MySQL JDBC URL |
+| Python `mysql-connector-python` | No driver changes required |
+| Python `PyMySQL` | No driver changes required |
+| Node.js `mysql2` | No driver changes required |
+| Go `go-sql-driver/mysql` | No driver changes required |
+| SQLAlchemy (Python ORM) | Use the `mysql+pymysql://` dialect |
+| Hibernate (Java ORM) | Use the MySQL dialect |
+| Rails ActiveRecord | Use the `mysql2` adapter |
+
+## Example: migrating a MySQL application
+
+The connection string change is typically the only modification required. Replace the MySQL host, port, and user with OceanBase equivalents:
+
+<Tabs>
+  <Tab title="Python">
+    ```python
+    import mysql.connector
+
+    # Before (MySQL)
+    # conn = mysql.connector.connect(host='mysql-host', port=3306, user='app', password='...', database='mydb')
+
+    # After (OceanBase) — only host, port, and user change
+    conn = mysql.connector.connect(
+        host='oceanbase-host',
+        port=2881,
+        user='app@mytenant',
+        password='...',
+        database='mydb'
+    )
+    ```
+  </Tab>
+  <Tab title="Java (JDBC)">
+    ```java
+    // Before (MySQL)
+    // String url = "jdbc:mysql://mysql-host:3306/mydb";
+
+    // After (OceanBase) — port and user format change
+    String url = "jdbc:mysql://oceanbase-host:2881/mydb";
+    Properties props = new Properties();
+    props.setProperty("user", "app@mytenant");
+    props.setProperty("password", "...");
+    Connection conn = DriverManager.getConnection(url, props);
+    ```
+  </Tab>
+  <Tab title="Node.js">
+    ```javascript
+    const mysql = require('mysql2');
+
+    // Before (MySQL)
+    // const conn = mysql.createConnection({ host: 'mysql-host', port: 3306, user: 'app', ... });
+
+    // After (OceanBase)
+    const conn = mysql.createConnection({
+        host: 'oceanbase-host',
+        port: 2881,
+        user: 'app@mytenant',
+        password: '...',
+        database: 'mydb'
+    });
+    ```
+  </Tab>
+</Tabs>

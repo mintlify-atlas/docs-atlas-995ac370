@@ -1,0 +1,137 @@
+---
+title: "OceanBase Architecture: Shared-Nothing Distributed Design"
+description: "Learn how OceanBase uses a shared-nothing architecture with Paxos-based replication across zones, partitions, log streams, and OBServer nodes."
+---
+
+OceanBase Database is built on a shared-nothing architecture where every node is equal — each runs its own SQL engine, storage engine, and transaction engine on commodity hardware. There is no shared disk or shared memory between nodes. Instead, nodes coordinate through the network using the Multi-Paxos consensus protocol, which gives OceanBase its high availability and strong consistency guarantees without the bottlenecks of a shared-storage design.
+
+## Core concepts
+
+The table below summarizes the principal building blocks of an OceanBase cluster. Each concept is described in detail in the sections that follow.
+
+| Concept | Layer | Purpose |
+|---|---|---|
+| Zone | Cluster | Availability zone grouping nodes for disaster recovery |
+| Partition | Table | Horizontal sharding of table data (hash / range / list) |
+| Tablet | Storage | Physical storage object for one partition replica |
+| Log Stream | Replication | Paxos group that replicates Tablets across zones |
+| OBServer | Node | The `observer` service process running on each machine |
+| Multi-Tenant | Isolation | Multiple isolated database instances in one cluster |
+| Resource Unit | Resource | CPU / memory / disk container assigned to a tenant |
+| obproxy | Proxy | Stateless routing proxy for client connections |
+
+## Zone
+
+A cluster of OceanBase nodes is divided into one or more availability zones. Every node belongs to exactly one zone. Zones are a logical concept — they can map to different racks, data centers, or geographic regions depending on the disaster-recovery requirements of the deployment.
+
+OceanBase places replicas of each Paxos group in different zones so that the loss of any single zone cannot cause data unavailability. A typical production deployment uses three zones: a majority quorum can still be reached even if one zone goes offline.
+
+<Info>
+Zones are the unit of fault isolation for OceanBase's Paxos replication. For RPO = 0 guarantees, replicas must span at least three zones.
+</Info>
+
+## Partition
+
+A table's data can be split horizontally into multiple shards called **partitions**. OceanBase supports three partitioning strategies:
+
+- **Hash** — rows are distributed by the hash of a partition key, producing an even distribution.
+- **Range** — rows are distributed by value ranges of a partition key, useful for time-series data.
+- **List** — rows are distributed by explicit enumerated values of a partition key.
+
+OceanBase also supports **secondary partitioning** (sub-partitioning), allowing a first-level partition to be further divided. For a two-level partition table, each leaf sub-partition is the physical unit of storage, while the first-level partition is a logical grouping only.
+
+```sql
+-- Example: order table partitioned by user_id (hash), then by month (range)
+CREATE TABLE orders (
+  order_id   BIGINT,
+  user_id    BIGINT,
+  order_date DATE,
+  amount     DECIMAL(10,2)
+)
+PARTITION BY HASH(user_id) PARTITIONS 16
+SUBPARTITION BY RANGE(MONTH(order_date)) (
+  SUBPARTITION p_jan VALUES LESS THAN (2),
+  SUBPARTITION p_feb VALUES LESS THAN (3),
+  -- ...
+  SUBPARTITION p_dec VALUES LESS THAN (13)
+);
+```
+
+Partitions of the same table can be distributed across multiple nodes within a zone, enabling the cluster to scale out read and write throughput linearly.
+
+## Log Stream
+
+Each physical partition's data changes are persisted through a **Log Stream** — a Paxos replication group that spans multiple nodes across zones. A single Log Stream covers multiple Tablets on the node where it resides.
+
+<CardGroup cols={2}>
+  <Card title="Leader replica" icon="crown">
+    The one replica per Log Stream that accepts write operations. The leader drives the Paxos protocol to replicate log entries to followers.
+  </Card>
+  <Card title="Follower replicas" icon="users">
+    Read-only replicas that receive and apply log entries from the leader. Followers participate in Paxos voting to elect a new leader on failure.
+  </Card>
+</CardGroup>
+
+Data consistency between leader and followers is enforced by Multi-Paxos: a write is committed only after a majority of replicas have acknowledged it. Tablets can be migrated between Log Streams to rebalance load across the cluster.
+
+## OBServer
+
+Each node in the cluster runs a single service process called `observer` (implemented in `src/observer/ob_server.h`). The `ObServer` class is a singleton that owns all major subsystems of the database engine:
+
+- SQL engine (`sql/ob_sql.h`) for parsing and executing queries
+- Storage engine for reading and writing Tablet data
+- Transaction engine for multi-version concurrency control
+- Log service (`logservice/ob_log_service.h`) for Paxos replication
+- Network frame for accepting client connections and inter-node RPC
+
+Observer processes communicate with each other over TCP/IP for both data replication and distributed query execution. Each observer also listens for direct client connections, though in practice clients connect through obproxy.
+
+<Note>
+The `observer` process is intentionally symmetric — there is no dedicated master node. Every observer can serve reads, writes, and SQL requests for the partitions it hosts.
+</Note>
+
+## Multi-Tenant
+
+OceanBase supports running multiple isolated database instances called **tenants** inside a single cluster. Each tenant is independent from an application perspective, and each can be configured in either MySQL or Oracle compatibility mode.
+
+There are three categories of tenants:
+
+| Tenant type | Description |
+|---|---|
+| `sys` | System tenant, created automatically. Stores cluster-level metadata. Always in MySQL mode. |
+| User tenant | Created by the administrator for applications. Can be MySQL or Oracle mode. |
+| Meta tenant | Created automatically alongside each user tenant. Stores private management data for that user tenant (configuration, location info, replica info, log stream status, backup/recovery metadata). Not physically replicated or backed up cross-instance. |
+
+## Resource Unit
+
+Tenant resource isolation is enforced through **Resource Units** — virtual containers inside an observer process that are assigned CPU, memory, and disk quotas. Multiple Resource Units form a **Resource Pool**, which specifies the unit type, the count of units, and which zones they are placed in. When a tenant is created, it is bound to a list of Resource Pools.
+
+<CardGroup cols={2}>
+  <Card title="Resource Unit" icon="box">
+    The smallest resource allocation granule. Encapsulates CPU, memory, and disk bounds for one tenant on one observer node.
+  </Card>
+  <Card title="Resource Pool" icon="server">
+    A collection of Resource Units. Defines the total resource footprint of a tenant across zones and nodes.
+  </Card>
+</CardGroup>
+
+## obproxy
+
+Client applications typically do not connect to OBServer nodes directly. Instead they connect to **obproxy**, a lightweight stateless routing proxy. obproxy caches partition location metadata and routes each SQL request to the OBServer node that hosts the relevant partition's leader replica, minimizing unnecessary network hops.
+
+Because obproxy is stateless, multiple obproxy instances can be placed behind a network load balancer to present a single virtual IP address to applications. If an OBServer node fails, obproxy automatically retries the request against a surviving replica.
+
+```
+Application
+    │
+    ▼
+ obproxy  (stateless, load balanced)
+    │
+    ├──► OBServer (Zone A) — leader for partition P1
+    ├──► OBServer (Zone B) — leader for partition P2
+    └──► OBServer (Zone C) — leader for partition P3
+```
+
+<Info>
+obproxy is a separate process from `observer`. It does not participate in the Paxos protocol and does not store any persistent state.
+</Info>

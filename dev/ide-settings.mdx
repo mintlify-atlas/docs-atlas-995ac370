@@ -1,0 +1,116 @@
+---
+title: "Configure Your IDE for OceanBase C++ Development"
+description: "Set up VS Code with the ccls language server for full cross-reference navigation, go-to-definition, and symbol search across the OceanBase codebase."
+---
+
+OceanBase is a large C++ codebase. To navigate it effectively, you need an IDE configured with a language server that can index the full project. This guide covers setting up VS Code with the `ccls` language server, which provides fast symbol lookup, go-to-definition, and cross-reference navigation across the entire OceanBase codebase.
+
+<Warning>
+  OceanBase cannot be compiled on Windows or macOS. The source code must live on a Linux machine. If you are developing on Windows or macOS, use VS Code's Remote SSH extension to edit and index the code on a remote Linux server.
+</Warning>
+
+## Why ccls instead of clangd or C/C++ extension
+
+In the C/C++ LSP ecosystem, the two most common choices are `clangd` and `ccls`. For OceanBase specifically, `ccls` is the recommended option for two reasons:
+
+1. **Post-index speed**: `ccls` builds its index more slowly than `clangd`, but once the index is built, symbol lookups and cross-references are faster.
+2. **Unity build compatibility**: OceanBase is built in unity mode. `clangd` does not support unity builds and cannot construct a correct index from `compile_commands.json` in this configuration. `ccls` handles it correctly.
+
+The built-in VS Code C/C++ extension also does not produce a reliable index for OceanBase and conflicts with `ccls`. It is not recommended.
+
+## Install ccls on the build server
+
+Install `ccls` on the Linux machine where the OceanBase source code lives.
+
+<Tabs>
+  <Tab title="CentOS">
+    ```bash
+    yum install epel-release
+    yum install snapd
+    systemctl enable --now snapd.socket
+    ln -s /var/lib/snapd/snap /snap
+    snap install ccls --classic
+    ```
+
+    <Note>
+      If you do not have root access, prefix the `yum` and `systemctl` commands with `sudo`.
+    </Note>
+
+    After installation, add the snap binary directory to your `PATH`. Add the following line to `~/.bashrc` or `~/.bash_profile`:
+
+    ```bash
+    export PATH=/var/lib/snapd/snap/bin:$PATH
+    ```
+
+    Then reload your shell environment:
+
+    ```bash
+    source ~/.bashrc
+    # or
+    source ~/.bash_profile
+    ```
+  </Tab>
+  <Tab title="Ubuntu / Debian">
+    ```bash
+    apt-get -y install ccls
+    ```
+
+    <Note>
+      If you do not have root access, prefix the command with `sudo`.
+    </Note>
+  </Tab>
+</Tabs>
+
+Verify the installation succeeded:
+
+```bash
+ccls --version
+```
+
+## Generate compile_commands.json
+
+`ccls` requires a `compile_commands.json` file to understand how each source file is compiled. OceanBase's `build.sh` script can generate this file directly:
+
+```bash
+bash build.sh ccls --init
+```
+
+After the command completes, `compile_commands.json` will be present in the root of the OceanBase repository. `ccls` reads this file when it starts indexing.
+
+## Configure VS Code
+
+### Connect to the remote Linux server (if applicable)
+
+If the source code lives on a remote Linux machine, install the **Remote - SSH** extension from the VS Code marketplace. Once installed, an icon appears in the bottom-left corner of the VS Code window.
+
+Click the icon and select **Connect to Host**, or open the command palette (`Ctrl+Shift+P`) and run **Remote-SSH: Connect to Host**. Enter `user@remote_ip` and provide your password when prompted.
+
+To use a non-standard SSH port, select **Add New SSH Host** and enter the full `ssh` command. VS Code will prompt you to save the configuration to an SSH config file, after which the host will appear in the **Connect to Host** list.
+
+### Install the ccls extension
+
+Search for `ccls` in the VS Code Extensions panel and install it. If you have the C/C++ extension installed, uninstall it — the two extensions conflict.
+
+### Configure ccls indexing threads
+
+By default, `ccls` uses 80% of available CPU cores for indexing. On machines with limited RAM (for example, 8-core / 16 GB), this can cause the system to hang because OceanBase's unity build mode is memory-intensive during indexing.
+
+Open VS Code settings, search for `ccls.index.threads`, and set it to a lower value appropriate for your machine.
+
+### Open the repository and start indexing
+
+1. Clone the repository and generate `compile_commands.json` as described above.
+2. Open the OceanBase repository folder in VS Code.
+3. Restart VS Code (or reload the window) so `ccls` picks up the `compile_commands.json` file.
+
+`ccls` will begin indexing automatically. A progress indicator appears at the bottom of the VS Code window while indexing is in progress. Once complete, you will have full cross-reference navigation: go-to-definition, find-all-references, and symbol search across the entire codebase.
+
+### Recommended keyboard shortcuts
+
+Consider configuring keyboard shortcuts for the most frequently used `ccls` commands:
+
+- **Find all references** — navigate to all call sites for a function or uses of a type
+- **Go to definition** — jump from a symbol to where it is defined
+- **Go to base class / derived class** — navigate the class hierarchy
+
+These can be set in VS Code's **Keyboard Shortcuts** editor (`Ctrl+K Ctrl+S`) by searching for `ccls`.

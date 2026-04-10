@@ -1,0 +1,64 @@
+---
+title: "Install the C++ Build Toolchain for OceanBase"
+description: "Install the required C++ build tools for OceanBase on Fedora, Debian, SUSE, and other supported Linux distributions. GLIBC ≤ 2.34 required."
+---
+
+To build OceanBase from source, you must first install the C++ toolchain in your development environment. The required packages and installation commands vary by Linux distribution and package manager. This page lists supported operating systems, the GLIBC version constraint, and installation instructions for each supported OS family.
+
+## Supported operating systems
+
+OceanBase makes specific assumptions about the underlying operating system. Not all systems are supported — in particular, Windows and macOS are not supported.
+
+| OS                  | Version               | Arch   | Compilable | Package Deployable | Compiled Binary Deployable | MYSQLTEST Passed |
+| ------------------- | --------------------- | ------ | ---------- | ------------------ | -------------------------- | ---------------- |
+| Alibaba Cloud Linux | 2.1903                | x86_64 | Yes        | Yes                | Yes                        | Yes              |
+| CentOS              | 7.2 / 8.3             | x86_64 | Yes        | Yes                | Yes                        | Yes              |
+| Debian              | 9.8 / 10.9            | x86_64 | Yes        | Yes                | Yes                        | Yes              |
+| Fedora              | 33                    | x86_64 | Yes        | Yes                | Yes                        | Yes              |
+| openSUSE            | 15.2                  | x86_64 | Yes        | Yes                | Yes                        | Yes              |
+| OpenAnolis          | 8.2                   | x86_64 | Yes        | Yes                | Yes                        | Yes              |
+| StreamOS            | 3.4.8                 | x86_64 | Unknown    | Yes                | Yes                        | Unknown          |
+| SUSE                | 15.2                  | x86_64 | Yes        | Yes                | Yes                        | Yes              |
+| Ubuntu              | 16.04 / 18.04 / 20.04 | x86_64 | Yes        | Yes                | Yes                        | Yes              |
+
+<Note>
+  Other Linux distributions may work. If you verify that OceanBase compiles and deploys on a distribution not listed above, feel free to submit a pull request to add it.
+</Note>
+
+## GLIBC version requirement
+
+OceanBase and its dependencies dynamically link against The GNU C Library (GLIBC). The version of the GLIBC shared library must be **less than or equal to 2.34**.
+
+<Note>
+  See [GitHub issue #1337](https://github.com/oceanbase/oceanbase/issues/1337) for background on this constraint.
+</Note>
+
+## Installation
+
+Choose the tab for your Linux distribution family and run the corresponding install command.
+
+<Tabs>
+  <Tab title="Fedora-based">
+    Applies to CentOS, Fedora, OpenAnolis, RedHat, UOS, and compatible distributions.
+
+    ```shell
+    yum install git wget rpm* cpio make glibc-devel glibc-headers binutils m4 libtool libaio
+    ```
+  </Tab>
+  <Tab title="Debian-based">
+    Applies to Debian, Ubuntu, and compatible distributions.
+
+    ```shell
+    apt-get install git wget rpm rpm2cpio cpio make build-essential binutils m4
+    ```
+  </Tab>
+  <Tab title="SUSE-based">
+    Applies to SUSE, openSUSE, and compatible distributions.
+
+    ```shell
+    zypper install git wget rpm cpio make glibc-devel binutils m4
+    ```
+  </Tab>
+</Tabs>
+
+Once the toolchain is installed, continue to [Build OceanBase from Source and Run Locally](/dev/build-and-run) to clone the repository and compile OceanBase.

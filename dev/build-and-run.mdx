@@ -1,0 +1,99 @@
+---
+title: "Build OceanBase from Source and Run Locally"
+description: "Clone the OceanBase repository, install the C++ toolchain, and build in debug or release mode. Deploy with obd.sh and connect via MySQL client."
+---
+
+OceanBase can be built from source on supported Linux distributions. This guide walks you through cloning the repository, compiling the `observer` binary in debug or release mode, deploying a local instance with the `obd.sh` utility, and connecting to it with a MySQL client.
+
+<Warning>
+  OceanBase only supports Linux. Windows and macOS are not supported for building or running OceanBase from source.
+</Warning>
+
+## Prerequisites
+
+Before building, install the required C++ toolchain for your Linux distribution. See the [Install the C++ Build Toolchain](/dev/toolchain) guide for supported operating systems, the GLIBC version requirement, and per-distro installation instructions.
+
+## Build and run
+
+<Steps>
+  <Step title="Clone the repository">
+    Clone the OceanBase source code to your development machine:
+
+    ```shell
+    git clone https://github.com/oceanbase/oceanbase.git
+    ```
+
+    Then change into the cloned directory:
+
+    ```shell
+    cd oceanbase
+    ```
+  </Step>
+
+  <Step title="Build the observer binary">
+    Build OceanBase from source in either debug or release mode. The `--init` flag downloads and sets up the required dependencies on the first build, and `--make` triggers compilation after CMake configuration.
+
+    <Tabs>
+      <Tab title="Debug mode">
+        Debug mode enables assertions and additional runtime checks. It is recommended for local development and troubleshooting.
+
+        ```shell
+        bash build.sh debug --init --make
+        ```
+      </Tab>
+      <Tab title="Release mode">
+        Release mode applies compiler optimizations and produces a faster binary suitable for performance testing.
+
+        ```shell
+        bash build.sh release --init --make
+        ```
+      </Tab>
+    </Tabs>
+
+    The build script automatically detects the number of CPU cores and runs `make` in parallel. For a full list of build types and options, run:
+
+    ```shell
+    bash build.sh -h
+    ```
+  </Step>
+
+  <Step title="Deploy a local OceanBase instance">
+    Once the `observer` binary is compiled, use the `obd.sh` utility to prepare and deploy a local single-node instance:
+
+    ```shell
+    ./tools/deploy/obd.sh prepare -p /tmp/obtest
+    ./tools/deploy/obd.sh deploy -c ./tools/deploy/single.yaml
+    ```
+
+    The `prepare` command sets up the working directory at the path specified by `-p`. The `deploy` command starts the OceanBase instance using the configuration in `single.yaml`.
+
+    <Note>
+      Check `./tools/deploy/single.yaml` to see the `mysql_port` the server is listening on. When deploying as the root user, the default port is `10000`. The connection examples below assume this default.
+    </Note>
+  </Step>
+
+  <Step title="Connect to OceanBase">
+    With the instance running, connect using the standard MySQL client or the bundled `obclient`:
+
+    <Tabs>
+      <Tab title="mysql">
+        ```shell
+        mysql -uroot -h127.0.0.1 -P10000
+        ```
+      </Tab>
+      <Tab title="obclient">
+        ```shell
+        ./deps/3rd/u01/obclient/bin/obclient -h127.0.0.1 -P10000 -uroot -Doceanbase -A
+        ```
+      </Tab>
+    </Tabs>
+  </Step>
+
+  <Step title="Shut down and clean up">
+    Run the following command to stop the OceanBase server and remove the deployment. This frees up the disk space used by the instance:
+
+    ```shell
+    ./tools/deploy/obd.sh destroy --rm -n single
+    ```
+  </Step>
+</Steps>

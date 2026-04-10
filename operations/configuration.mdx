@@ -1,0 +1,201 @@
+---
+title: "Configure OceanBase: System Parameters and Tenant Settings"
+description: "Tune OceanBase with ALTER SYSTEM and SET commands. Configure log levels, I/O bandwidth, debug sync, and tenant resource limits at runtime."
+---
+
+OceanBase separates configuration into two layers: cluster-level system parameters that apply across all nodes, and session-level variables that apply to individual connections or requests. Both can be changed at runtime without restarting the server. This page covers the main configuration commands, log-related parameters, and the resource model used to manage multi-tenant deployments.
+
+## Parameter scope
+
+OceanBase has two distinct configuration mechanisms:
+
+| Mechanism | Command | Scope | Persistence |
+|---|---|---|---|
+| System parameters | `ALTER SYSTEM SET` | Cluster-wide (all OBServer nodes) | Persisted to disk, survive restart |
+| Session variables | `SET variable = value` | Current session only | Lost when the session ends |
+
+System parameters are cluster-level by default. Changes take effect immediately on all nodes without a restart. Session variables follow the standard MySQL variable model: `SET` changes the current session, and `SET GLOBAL` changes the default for new sessions.
+
+## Log configuration parameters
+
+OceanBase's logging system is controlled entirely through runtime SQL commands. The following parameters are the most commonly adjusted during operations and debugging.
+
+### Log I/O bandwidth limit
+
+OceanBase throttles log output by disk bandwidth. The default limit is 30 MB/s. If logs are being dropped under a heavy diagnostic workload, raise the limit:
+
+```sql
+ALTER SYSTEM SET syslog_io_bandwidth_limit='1G';
+```
+
+When the limit is reached, OceanBase writes a rate-limit indicator in the log:
+
+```
+REACH SYSLOG RATE LIMIT [bandwidth]
+```
+
+### Per-error WDIAG log limit
+
+WDIAG-level logs (diagnostic warnings) are throttled per error code. The default is 200 log lines per error code per second. Raise this when investigating a specific error that is being suppressed:
+
+```sql
+ALTER SYSTEM SET diag_syslog_per_error_limit=1000;
+```
+
+When logs are dropped by this limiter, OceanBase writes:
+
+```
+Throttled WDIAG logs in last second
+```
+
+### Synchronous log output
+
+By default, OceanBase writes logs asynchronously for performance. Switch to synchronous mode to ensure log lines are flushed immediately — useful when reproducing a crash or timing-sensitive issue:
+
+```sql
+ALTER SYSTEM SET enable_async_syslog='False';
+```
+
+Restore async logging after debugging:
+
+```sql
+ALTER SYSTEM SET enable_async_syslog='True';
+```
+
+### Log level
+
+Adjust the global log level for the current session:
+
+```sql
+SET ob_log_level=debug;
+```
+
+You can also change the cluster-wide `syslog_level` parameter. Valid levels are `DEBUG`, `TRACE`, `INFO`, `WDIAG`, `EDIAG`, `WARN`, and `ERROR`:
+
+```sql
+ALTER SYSTEM SET syslog_level='DEBUG';
+```
+
+To limit elevated log levels to a single query, use a SQL hint instead of changing the global level:
+
+```sql
+SELECT /*+ log_level("ERROR") */ * FROM foo;
+```
+
+### Log file rotation
+
+Control log disk usage with the following parameters:
+
+```sql
+-- Enable automatic deletion of old log files
+ALTER SYSTEM SET enable_syslog_recycle=True;
+
+-- Keep at most 10 log files of each type
+ALTER SYSTEM SET max_syslog_file_count=10;
+```
+
+## Debug sync timeout
+
+Debug sync is a mechanism that pauses execution at named checkpoints in the OceanBase source code. It is disabled by default. Enable it by setting a non-zero timeout (in microseconds):
+
+```sql
+ALTER SYSTEM SET debug_sync_timeout='100000s';
+```
+
+<Note>
+The unit of `debug_sync_timeout` is microseconds despite the `s` suffix in the value string. The string `'100000s'` means 100,000 seconds worth of microseconds as an upper bound. To disable debug sync, set the value to `0`.
+</Note>
+
+With debug sync enabled, you can set a named sync point and wait for a signal before continuing execution:
+
+```sql
+-- Pause execution at a named sync point
+SET ob_global_debug_sync = 'BEFORE_UNIT_MANAGER_LOAD wait_for signal_name execute 10000';
+
+-- Resume by sending the signal
+SET ob_global_debug_sync = 'now signal signal_name';
+
+-- Clear the sync point
+SET ob_global_debug_sync = 'BEFORE_UNIT_MANAGER_LOAD clear';
+```
+
+## Multi-tenant resource configuration
+
+OceanBase supports multiple isolated tenant instances within a single cluster. Each tenant is allocated resources through a hierarchy of **Resource Units** and **Resource Pools**.
+
+### Resource units
+
+A resource unit is a virtual container on an OBServer node that holds a fixed allocation of CPU, memory, and disk. Each observer process hosts multiple resource units belonging to different tenants.
+
+Create a resource unit specification:
+
+```sql
+CREATE RESOURCE UNIT unit_1c2g
+  MAX_CPU 1,
+  MIN_CPU 1,
+  MEMORY_SIZE '2G',
+  MAX_IOPS 10000,
+  MIN_IOPS 1000,
+  IOPS_WEIGHT 1,
+  LOG_DISK_SIZE '2G';
+```
+
+### Resource pools
+
+A resource pool groups resource units and specifies how many units to create and in which zones:
+
+```sql
+CREATE RESOURCE POOL pool_for_tenant
+  UNIT = 'unit_1c2g',
+  UNIT_NUM = 1,
+  ZONE_LIST = ('zone1', 'zone2', 'zone3');
+```
+
+`UNIT_NUM` controls how many resource units are created per zone. Increasing this value scales a tenant's capacity horizontally within the cluster.
+
+### Creating a tenant
+
+Assign a resource pool to a tenant at creation time. Choose `mysql` mode for MySQL compatibility:
+
+```sql
+CREATE TENANT my_tenant
+  CHARSET = utf8mb4,
+  RESOURCE_POOL_LIST = ('pool_for_tenant'),
+  SET ob_compatibility_mode = 'mysql';
+```
+
+### Modifying tenant resources
+
+Resize a resource unit without downtime:
+
+```sql
+ALTER RESOURCE UNIT unit_1c2g
+  MAX_CPU 2,
+  MEMORY_SIZE '4G';
+```
+
+Changes to resource unit specifications take effect immediately for all pools using that unit.
+
+## System tenant vs. user tenant
+
+After cluster initialization, a special tenant named `sys` exists automatically. The `sys` tenant stores cluster metadata and is always in MySQL compatibility mode. Do not use the `sys` tenant for application data.
+
+Each user tenant you create also has a corresponding **Meta tenant** created automatically. The Meta tenant stores private data for the user tenant — including configuration items, log stream status, replica placement, and backup and recovery metadata — and is not directly accessible. Its lifecycle is tied to the user tenant.
+
+<Warning>
+Do not drop or modify the `sys` tenant or any Meta tenant. These are internal tenants managed by OceanBase and are required for cluster operation.
+</Warning>
+
+## Summary of key parameters
+
+| Parameter | Type | Default | Description |
+|---|---|---|---|
+| `syslog_io_bandwidth_limit` | String | `30MB` | Log IO bandwidth cap (e.g. `'1G'`) |
+| `diag_syslog_per_error_limit` | Integer | `200` | Max WDIAG logs per error code per second |
+| `enable_async_syslog` | Boolean | `True` | Write logs asynchronously |
+| `syslog_level` | String | `WDIAG` | Cluster-wide log level |
+| `enable_syslog_recycle` | Boolean | `False` | Auto-delete old log files |
+| `max_syslog_file_count` | Integer | `0` | Max files per log type (0 = unlimited) |
+| `debug_sync_timeout` | Integer | `0` | Microseconds; 0 disables debug sync |
+
+All parameters in this table are cluster-level and take effect dynamically without a restart.

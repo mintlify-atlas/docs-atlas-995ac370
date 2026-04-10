@@ -1,0 +1,65 @@
+---
+title: "Deploy OceanBase with the All-in-One Installer"
+description: "Install and start a standalone OceanBase instance in minutes using the all-in-one shell installer on any supported Linux distribution."
+---
+
+The all-in-one installer is the fastest way to get a standalone OceanBase instance running on a Linux machine. It downloads and configures OceanBase Database Deployer (OBD) and all required dependencies, then uses the `obd demo` command to spin up a single-node cluster ready for local development and evaluation.
+
+<Warning>
+  The all-in-one installer only works on Linux. macOS and Windows are not supported. Use the [Docker method](/quickstart-docker) if you are on a non-Linux system.
+</Warning>
+
+<Steps>
+  <Step title="Download and install the all-in-one package">
+    Run the following command to download and execute the installer script. An internet connection is required.
+
+    ```shell
+    bash -c "$(curl -s https://obbusiness-private.oss-cn-shanghai.aliyuncs.com/download-center/opensource/oceanbase-all-in-one/installer.sh)"
+    ```
+
+    The script installs OBD and the OceanBase toolchain under `~/.oceanbase-all-in-one/`.
+  </Step>
+
+  <Step title="Load the environment">
+    Source the environment file to add the OBD binaries to your shell path:
+
+    ```shell
+    source ~/.oceanbase-all-in-one/bin/env.sh
+    ```
+
+    <Tip>
+      Add this line to your `~/.bashrc` or `~/.zshrc` so the environment is loaded automatically in future shell sessions.
+    </Tip>
+  </Step>
+
+  <Step title="Deploy a standalone OceanBase instance">
+    Use `obd demo` to deploy a minimal single-node OceanBase cluster:
+
+    ```shell
+    obd demo
+    ```
+
+    OBD provisions the observer process, initializes the system tenant, and starts all required services. The deployment takes a few minutes on first run.
+  </Step>
+
+  <Step title="Connect to the database">
+    Once the deployment finishes, connect using the MySQL client. By default, `obd demo` configures the instance on port `2881`:
+
+    ```shell
+    mysql -uroot -h127.0.0.1 -P2881
+    ```
+
+    You are connected to the `root` user of the `sys` tenant. You can now create tenants, databases, and tables.
+  </Step>
+</Steps>
+
+## Next steps
+
+<CardGroup cols={2}>
+  <Card title="Deploy on Kubernetes" icon="dharmachakra" href="/quickstart-kubernetes">
+    Run OceanBase in a Kubernetes cluster with ob-operator for production-grade orchestration
+  </Card>
+  <Card title="System architecture" icon="sitemap" href="/architecture/overview">
+    Learn how OceanBase zones, partitions, and log streams work together
+  </Card>
+</CardGroup>

@@ -1,0 +1,88 @@
+---
+title: "Run OceanBase in Docker for Local Development"
+description: "Deploy a mini standalone OceanBase instance using Docker with a single command. Connect with obclient or the MySQL client on port 2881."
+---
+
+The OceanBase Docker image lets you run a mini standalone instance with a single `docker run` command. This is the quickest path to a working OceanBase environment on any platform that supports Docker, including macOS and Linux.
+
+OceanBase images are published to three container registries. If you have trouble pulling from Docker Hub, use the quay.io or ghcr.io mirrors instead.
+
+<Note>
+  The `mini` mode used here is intended for local development and evaluation. It constrains memory and storage to fit on a standard laptop or CI runner. Do not use `MODE=mini` in production.
+</Note>
+
+<Steps>
+  <Step title="Start an OceanBase instance">
+    Choose a registry and run the container. The instance listens on port `2881`.
+
+    <Tabs>
+      <Tab title="Docker Hub">
+        ```shell
+        docker run -p 2881:2881 --name oceanbase-ce -e MODE=mini -d oceanbase/oceanbase-ce
+        ```
+      </Tab>
+      <Tab title="quay.io">
+        ```shell
+        docker run -p 2881:2881 --name oceanbase-ce -e MODE=mini -d quay.io/oceanbase/oceanbase-ce
+        ```
+      </Tab>
+      <Tab title="ghcr.io">
+        ```shell
+        docker run -p 2881:2881 --name oceanbase-ce -e MODE=mini -d ghcr.io/oceanbase/oceanbase-ce
+        ```
+      </Tab>
+    </Tabs>
+
+    The container starts OceanBase in the background. Initialization takes about two to five minutes on first boot. You can follow progress with:
+
+    ```shell
+    docker logs -f oceanbase-ce
+    ```
+
+    Wait until you see a message indicating the bootstrap is complete before connecting.
+  </Step>
+
+  <Step title="Connect to the instance">
+    Connect using `obclient` bundled inside the container, or use a MySQL client from your host machine.
+
+    <Tabs>
+      <Tab title="obclient (inside container)">
+        ```shell
+        docker exec -it oceanbase-ce obclient -h127.0.0.1 -P2881 -uroot
+        ```
+      </Tab>
+      <Tab title="MySQL client (from host)">
+        ```shell
+        mysql -uroot -h127.0.0.1 -P2881
+        ```
+      </Tab>
+    </Tabs>
+
+    Both commands connect you to the `root` user of the `sys` tenant.
+  </Step>
+</Steps>
+
+## Stopping and removing the container
+
+To stop the running instance:
+
+```shell
+docker stop oceanbase-ce
+```
+
+To remove it entirely:
+
+```shell
+docker rm oceanbase-ce
+```
+
+## Next steps
+
+<CardGroup cols={2}>
+  <Card title="Deploy on Kubernetes" icon="dharmachakra" href="/quickstart-kubernetes">
+    Move to a production-grade deployment with ob-operator
+  </Card>
+  <Card title="MySQL compatibility" icon="database" href="/features/mysql-compatibility">
+    Learn which MySQL features and syntax OceanBase supports
+  </Card>
+</CardGroup>

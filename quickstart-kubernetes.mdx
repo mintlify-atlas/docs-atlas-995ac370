@@ -1,0 +1,128 @@
+---
+title: "Deploy OceanBase on Kubernetes with ob-operator"
+description: "Run OceanBase in a Kubernetes cluster using ob-operator for production-grade orchestration, automated failover, and lifecycle management."
+---
+
+OceanBase can be deployed and managed inside a Kubernetes cluster using [ob-operator](https://github.com/oceanbase/ob-operator), a Kubernetes operator maintained by the OceanBase team. ob-operator introduces custom resource definitions (CRDs) that let you declare OceanBase clusters, tenants, and backup policies as Kubernetes objects, and then reconciles the actual cluster state to match your declarations.
+
+This approach is recommended for teams that already operate Kubernetes infrastructure and want production-grade lifecycle management, including automated failover, rolling upgrades, and tenant-level resource isolation.
+
+<Note>
+  The steps below provide an overview. Full installation instructions, prerequisites, and configuration options are documented at [oceanbase.github.io/ob-operator](https://oceanbase.github.io/ob-operator).
+</Note>
+
+<Steps>
+  <Step title="Review the prerequisites">
+    Before deploying, confirm your environment meets the minimum requirements:
+
+    - A running Kubernetes cluster (v1.20 or later recommended)
+    - `kubectl` configured with access to the cluster
+    - Sufficient node resources — OceanBase requires meaningful CPU and memory headroom even in a minimal configuration
+
+    Check the [ob-operator documentation](https://oceanbase.github.io/ob-operator) for the exact resource requirements for your target deployment size.
+  </Step>
+
+  <Step title="Install ob-operator">
+    Apply the ob-operator manifests to your cluster. The operator runs in its own namespace and registers the OceanBase CRDs.
+
+    ```shell
+    kubectl apply -f https://raw.githubusercontent.com/oceanbase/ob-operator/stable/deploy/operator.yaml
+    ```
+
+    <Tip>
+      Pin the URL to a specific release tag rather than `stable` in production environments. Check the [ob-operator releases page](https://github.com/oceanbase/ob-operator/releases) for the latest version.
+    </Tip>
+
+    Verify the operator pod is running:
+
+    ```shell
+    kubectl get pods -n oceanbase-system
+    ```
+  </Step>
+
+  <Step title="Create an OceanBase cluster resource">
+    Define an `OBCluster` custom resource in a YAML file. The following is a minimal example:
+
+    ```yaml
+    apiVersion: oceanbase.oceanbase.com/v1alpha1
+    kind: OBCluster
+    metadata:
+      name: my-ob-cluster
+      namespace: default
+    spec:
+      clusterName: my-ob-cluster
+      clusterId: 1
+      topology:
+        - zone: zone1
+          replica: 1
+      observer:
+        image: oceanbase/oceanbase-ce:latest
+        resource:
+          cpu: 2
+          memory: 10Gi
+        storage:
+          dataStorage:
+            storageClass: standard
+            size: 50Gi
+          redoLogStorage:
+            storageClass: standard
+            size: 50Gi
+          sysLogStorage:
+            storageClass: standard
+            size: 10Gi
+    ```
+
+    Apply the resource to your cluster:
+
+    ```shell
+    kubectl apply -f ob-cluster.yaml
+    ```
+
+    <Warning>
+      Storage class names (`standard` in the example above) vary by Kubernetes provider. Replace them with the storage class available in your cluster. Run `kubectl get storageclass` to list available classes.
+    </Warning>
+  </Step>
+
+  <Step title="Monitor the deployment">
+    Watch the cluster come up by checking the status of the `OBCluster` resource and the pods it creates:
+
+    ```shell
+    kubectl get obcluster my-ob-cluster -o wide
+    kubectl get pods -l oceanbase.oceanbase.com/cluster=my-ob-cluster
+    ```
+
+    Initialization takes several minutes. The cluster is ready when the `OBCluster` status shows `Running`.
+  </Step>
+
+  <Step title="Connect to the cluster">
+    Once the cluster is running, retrieve the connection details from the Kubernetes service created by ob-operator:
+
+    ```shell
+    kubectl get svc -l oceanbase.oceanbase.com/cluster=my-ob-cluster
+    ```
+
+    Use the service's cluster IP and port to connect with the MySQL client:
+
+    ```shell
+    mysql -uroot -h<CLUSTER_IP> -P2881
+    ```
+
+    Replace `<CLUSTER_IP>` with the `CLUSTER-IP` value shown in the service list.
+  </Step>
+</Steps>
+
+## Further reading
+
+- [ob-operator GitHub repository](https://github.com/oceanbase/ob-operator) — source code, issue tracker, and release notes
+- [ob-operator documentation](https://oceanbase.github.io/ob-operator) — full deployment guide, CRD reference, and operational runbooks
+
+## Next steps
+
+<CardGroup cols={2}>
+  <Card title="Operations guide" icon="gear" href="/operations/deployment">
+    Learn about configuration, monitoring, and backup-restore for OceanBase
+  </Card>
+  <Card title="High availability" icon="shield-check" href="/architecture/high-availability">
+    Understand how OceanBase achieves RPO = 0 and RTO under 8 seconds
+  </Card>
+</CardGroup>
